@@ -5796,6 +5796,17 @@ std::vector<generated_projector> generated_projectors() {
          []() { return write_tiny_qwen3a_mmproj_gguf("jllama-c-api-every-projector-tensor-qwen3a-mmproj"); },
          {"-c", "1024", "-b", "1024", "-ub", "1024"},
          half_a_second_of_a_tone},
+        {"qwen3vl",
+         []() {
+             tiny_model_spec spec = tiny_model_spec::qwen35("jllama-c-api-every-projector-tensor-qwen3vl");
+             spec.n_ctx_train = 512;
+             return write_tiny_llama_gguf(spec);
+         },
+         []() {
+             return jllama_test::write_tiny_qwen3vl_mmproj_gguf("jllama-c-api-every-projector-tensor-qwen3vl-mmproj");
+         },
+         {"-c", "512"},
+         []() { return base64_of(bmp_solid(64, 32, {200, 40, 90})); }},
         // LFM3-Omni's two encoders, each without the speech generator of the real pair
         {"lfm3vl",
          []() { return write_tiny_lfm3_gguf("jllama-c-api-every-projector-tensor-lfm3vl", true, true); },
@@ -5916,8 +5927,8 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
                          ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
-                                           sweep_case{"qwen3a"}, sweep_case{"lfm3vl"}, sweep_case{"lfm3a"},
-                                           sweep_case{"muse_glimmer_1_5"}, sweep_case{"pixtral"}),
+                                           sweep_case{"qwen3a"}, sweep_case{"qwen3vl"}, sweep_case{"lfm3vl"},
+                                           sweep_case{"lfm3a"}, sweep_case{"muse_glimmer_1_5"}, sweep_case{"pixtral"}),
                          sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
@@ -20667,6 +20678,11 @@ struct FakeVideoDecoder {
     std::atomic<bool> fail_start{false};
     // With hides_frame_count, open reports no frame count (-1), only the duration and the frame rate.
     std::atomic<bool> hides_frame_count{false};
+    // The width and height of a video are its two bytes times this: a frame larger than 255 pixels.
+    std::atomic<int> size_factor{1};
+    // The size the last stream was started with: what the frames are to be scaled to.
+    std::atomic<int> started_width{0};
+    std::atomic<int> started_height{0};
     // >= 0: the colour of the first frame of every stream, instead of the colour of its index.
     std::atomic<int> first_frame_colour{-1};
     std::atomic<float> fps_asked{-1.0f};
@@ -20733,18 +20749,22 @@ struct FakeVideoDecoder {
             }
             self->opened++;
             self->record_thread();
-            info->width = data[5];
-            info->height = data[6];
+            const unsigned int width = data[5] * static_cast<unsigned int>(self->size_factor.load());
+            const unsigned int height = data[6] * static_cast<unsigned int>(self->size_factor.load());
+            info->width = width;
+            info->height = height;
             info->fps = static_cast<float>(data[7]);
             info->n_frames = self->hides_frame_count.load() ? -1 : data[4];
             info->duration = static_cast<float>(data[4]) / static_cast<float>(data[7]);
-            return new Stream{self, data[4], 0, data[5], data[6]};
+            return new Stream{self, data[4], 0, width, height};
         };
         d.start = [](void *state, unsigned int width, unsigned int height, float fps, bool *fps_picked) -> bool {
             auto *stream = static_cast<Stream *>(state);
             stream->owner->started++;
             stream->owner->record_thread();
             stream->owner->fps_asked = fps;
+            stream->owner->started_width = static_cast<int>(width);
+            stream->owner->started_height = static_cast<int>(height);
             stream->width = width;
             stream->height = height;
             *fps_picked = stream->owner->picks_fps.load();
@@ -21419,6 +21439,116 @@ TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHo
     EXPECT_EQ(estimated.dump(), counted.dump()) << "another sample of the clip's frames";
     jllama_model_free(model);
     std::remove(text.c_str());
+    std::remove(mmproj.c_str());
+}
+
+// vllm-sr's Decision 3.0 (decision type "vllm-d3") over a Qwen3.5 vision projector: since b13707 (#35240) it reads
+// videos in /v1/systemone.
+namespace {
+struct d3_model {
+    std::string text = write_tiny_llama_gguf(tiny_model_spec::vllm_d3("jllama-c-api-vllm-d3"));
+    std::string mmproj = jllama_test::write_tiny_qwen3vl_mmproj_gguf("jllama-mmproj-vllm-d3");
+    FakeVideoDecoder decoder;
+    jllama_video_decoder c_decoder = decoder.c_decoder();
+    // without causal attention a prompt has to fit one physical batch
+    jllama_model *model = load_with_mmproj(text, mmproj, "4096", &c_decoder, {"-b", "4096", "-ub", "4096"});
+
+    ~d3_model() {
+        jllama_model_free(model);
+        std::remove(text.c_str());
+        std::remove(mmproj.c_str());
+    }
+    // The response to one question about `fields` (state and media), null for a refused request.
+    json ask(json fields, jllama_status expected = JLLAMA_STATUS_OK) const {
+        if (!fields.contains("state")) {
+            fields["state"] = nullptr; // a question about the media alone
+        }
+        fields["questions"] = {{"seen",
+                                {{"type", "choice"},
+                                 {"instructions", "What is it?"},
+                                 {"criteria", {{"cat", nullptr}, {"dog", nullptr}}}}}};
+        Owned response;
+        EXPECT_EQ(jllama_systemone(model, fields.dump().c_str(), &response.s), expected) << jllama_last_error();
+        return response.s != nullptr ? json::parse(response.str()) : json();
+    }
+};
+
+std::string video_url(const std::vector<uint8_t> &video) { return "data:video/mp4;base64," + base64_of(video); }
+} // namespace
+
+TEST(CApiVllmD3, AVideoIsAtMostThirtyTwoFramesOfAHundredAndNinetySixTokens) {
+    d3_model d3;
+    ASSERT_NE(d3.model, nullptr) << jllama_last_error();
+    // fifty seconds at two frames a second are a hundred frames: thirty-two of them, over the whole video
+    const std::vector<uint8_t> long_video = fake_video(200, 32, 32, 4);
+    d3.ask({{"videos", {video_url(long_video)}}});
+    const std::vector<int> indices = d3.decoder.indices_read();
+    ASSERT_EQ(indices.size(), 32u);
+    EXPECT_EQ(indices.front(), 0);
+    EXPECT_EQ(indices.back(), 199);
+    // a frame of 1280 x 720 is 576 x 320, 180 tokens of 32 x 32 pixels, below the limit of 196
+    d3.decoder.size_factor = 8;
+    const std::vector<uint8_t> large_video = fake_video(8, 160, 90, 4);
+    const int tokens = d3.ask({{"videos", {video_url(large_video)}}}).at("usage").at("input_tokens").get<int>();
+    EXPECT_EQ(d3.decoder.started_width.load(), 576);
+    EXPECT_EQ(d3.decoder.started_height.load(), 320);
+    EXPECT_GE(tokens, 2 * 180); // four frames, merged in pairs
+
+    // the limits are the decision model's: another Qwen3.5 with the same projector samples every frame of the two a
+    // second and keeps the size
+    const std::string plain = write_tiny_llama_gguf([] {
+        tiny_model_spec spec = tiny_model_spec::qwen35("jllama-c-api-vllm-d3-plain");
+        spec.n_ctx_train = 8192;
+        return spec;
+    }());
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_with_mmproj(plain, d3.mmproj, "8192", &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    tokens_evaluated(model, media_prompt_request(model, long_video));
+    EXPECT_EQ(decoder.indices_read().size(), 100u);
+    decoder.size_factor = 8;
+    tokens_evaluated(model, media_prompt_request(model, large_video));
+    EXPECT_EQ(decoder.started_width.load(), 1280);
+    jllama_model_free(model);
+    std::remove(plain.c_str());
+}
+
+TEST(CApiVllmD3, ImagesAreReadBeforeVideosWhicheverFieldTheyComeIn) {
+    d3_model d3;
+    ASSERT_NE(d3.model, nullptr) << jllama_last_error();
+    const std::string video = video_url(fake_video(8, 32, 32, 4));
+    const std::string image = "data:image/bmp;base64," + base64_of(bmp_solid(64, 64, {200, 40, 90}));
+    const auto answers = [&](const json &fields) { return d3.ask(fields).at("answers"); };
+
+    const json fields = answers({{"images", {image}}, {"videos", {video}}});
+    EXPECT_EQ(answers({{"files", {image, video}}}), fields);
+    EXPECT_EQ(answers({{"files", {video, image}}}), fields) << "the video was read before the image";
+    EXPECT_NE(answers({{"images", {image}}}), fields) << "the video was not read";
+    EXPECT_NE(answers({{"videos", {video}}}), fields) << "the image was not read";
+
+    // a video_url part of a chat message is the same video
+    const json text = {{"type", "text"}, {"text", "look"}};
+    const auto state = [](json content) { return json::array({{{"role", "user"}, {"content", std::move(content)}}}); };
+    const json part = {{"type", "video_url"}, {"video_url", {{"url", video}}}};
+    EXPECT_EQ(answers({{"state", state(json::array({part, text}))}}),
+              answers({{"state", state(json::array({text}))}, {"videos", {video}}}));
+}
+
+TEST(CApiVllmD3, AnotherDecisionModelRefusesVideos) {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-decision-video"));
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-mmproj-decision-video");
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_with_mmproj(path, mmproj, "1024", &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    json request = json::parse(SYSTEMONE_REQUEST);
+    request["videos"] = json::array({video_url(fake_video(8, 32, 32, 4))});
+    Owned refused;
+    expect_refused(jllama_systemone(model, request.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "\"videos\" is not supported");
+    jllama_model_free(model);
+    std::remove(path.c_str());
     std::remove(mmproj.c_str());
 }
 

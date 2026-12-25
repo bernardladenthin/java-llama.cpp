@@ -52,7 +52,7 @@ as assets and copy them to files dir) and pass the absolute path to `ModelParame
 | Artifact | Content | Requirement |
 |---|---|---|
 | `llama-android` | the library + the CPU backend modules | any arm64-v8a or x86_64 Android environment, API 28+ |
-| `llama-android-opencl` | the OpenCL backend module only (Adreno-tuned kernels, arm64-v8a); depends on `llama-android` | device OpenCL ICD (`libOpenCL.so`) — Qualcomm Adreno drivers ship one. Without an ICD the module fails to load and the model runs on the CPU modules, with a log line; the artifact is additive, never a replacement. Optional: Qualcomm's `libadreno-opencl-kernels.so` in the app's own `jniLibs/arm64-v8a`, which is not shipped |
+| `llama-android-opencl` | the OpenCL backend module only (Adreno-tuned kernels, arm64-v8a); depends on `llama-android` | device OpenCL 3.0 ICD (`libOpenCL.so`) — current Qualcomm Adreno drivers ship one. Without it the module fails to load and the model runs on the CPU modules, with a log line; the artifact is additive, never a replacement. Optional: Qualcomm's `libadreno-opencl-kernels.so` in the app's own `jniLibs/arm64-v8a`, which is not shipped |
 
 ## How this build works
 

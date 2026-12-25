@@ -351,6 +351,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13706-b13710 bump (2026-12-25)**: not measured on a GPU -- SYCL's softmax fix (#35708) and the two
+  opt-in flash-attention paths for Xe2 (`GGML_SYCL_FA_DPAS_F16_KV`, `GGML_SYCL_FA_DPAS_Q8_0_RETILE`, #32486), and
+  CONV_3D over Qualcomm's binary kernels on an Adreno X2 (#32269).
 - **From the b13689-b13706 bump (2026-12-24)**: not measured on a GPU -- Vulkan on AMD's proprietary driver from 26.12.1
   (#35074) and on NVIDIA DGX/RTX Spark under Windows
   (#35049); OpenCL's GET_ROWS over Q8_0 (#32204) and POOL_2D (#35763) on Adreno; and the start of a mixture of experts

@@ -785,6 +785,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **Build toolchain:** the Windows CUDA module is built with the CUDA 13.5.1 archives (13.5.0 before; the Linux job
+  takes the newest 13.5 package by itself), and the Linux aarch64 and s390x libraries in the manylinux_2_28 images of
+  2026-12-19, which bring no new compiler or C library.
+- **llama.cpp b13710** (from b13706, four upstream commits). vllm-sr's Decision 3.0 (`vllm-d3`) reads videos in
+  `/v1/systemone` (#35240): `LlamaModel.handleSystemOne`, `jllama_systemone` and the native server take `"videos"`, or
+  `video_url` parts of a state of chat messages, decoded by `ffmpeg` or by the application's `VideoDecoder`
+  (`CApiVllmD3`, over a generated model and a generated Qwen3-VL projector). **The Android OpenCL module needs an
+  OpenCL 3.0 driver**: it references `clCreateBufferWithProperties` (#32269), and on a device whose `libOpenCL.so` lacks
+  it the module does not open and the model runs on the CPU. The SYCL module no longer writes past its local memory in
+  a softmax with a large work group (#35708), and two of its flash-attention paths for Intel's Xe2 GPUs can be turned
+  on with `GGML_SYCL_FA_DPAS_F16_KV` and `GGML_SYCL_FA_DPAS_Q8_0_RETILE` (#32486). None of the GPU changes was measured
+  (TODO.md). The patch series applies unchanged; the WebUI did not change.
 - **llama.cpp b13706** (from b13689, 17 upstream commits). `pool_groups` for embeddings (#34451, see "Added"). A tool
   argument that may be a string or something else keeps its type with the Muse models (#35590): null, a number or an
   object was handed over as its text (`MuseToolCalls.AnArgumentOfSeveralTypesKeepsTheTypeItsTextHas`). Pocket TTS and
@@ -813,10 +825,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   whose template has one failed to load. A DFlash, DFlash2 or DSpark draft on another device than its target -- on the
   CPU next to a target on a GPU, or on a second GPU -- gets the target's hidden states gathered on the target's device
   instead of the whole buffer copied through the host (#35642). The Android OpenCL module (`opencl-android-aarch64`,
-  `llama-android-opencl`) no longer references two functions of OpenCL 2.1 and 3.0 (#35515): on a device whose
-  `libOpenCL.so` lacks them it did not open and the model ran on the CPU; `verify-native-deps.py` holds the module to
-  OpenCL 2.0 now (not run on a device). The OpenCL modules pad by reflection (#35692), compute a Q6_K matmul on an
-  Adreno 830 with a legal work group (#31485) and remember a flash-attention program the driver refused to build
+  `llama-android-opencl`) no longer references two functions of OpenCL 2.1 and 3.0 (#35515); b13710 above
+  references one again, so the module needs an OpenCL 3.0 driver. The OpenCL modules pad by reflection (#35692),
+  compute a Q6_K matmul on an Adreno 830 with a legal work group (#31485) and remember a flash-attention program the driver refused to build
   (#35699, see the README); the Vulkan module gets a fix to its cooperative-matrix flash attention (#35717), and the
   CUDA module is built with fewer flash-attention variants for five rare head sizes (#35697). The patch
   series applies unchanged; no source of this project changed.

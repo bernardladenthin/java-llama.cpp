@@ -1958,9 +1958,8 @@ jobs:
     runs-on: windows-2025
     env:
       # The CUDA redist manifest (redistrib_<this>.json) the archives are verified against; empty
-      # takes the newest 13.5.x manifest the redist index lists (the run prints which). 13.5.0 is
-      # what the first run with 13.5 took (42783058488, 2026-11-10).
-      CUDA_REDIST_MANIFEST: "13.5.0"
+      # takes the newest 13.5.x manifest the redist index lists (the run prints which).
+      CUDA_REDIST_MANIFEST: "13.5.1"
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
