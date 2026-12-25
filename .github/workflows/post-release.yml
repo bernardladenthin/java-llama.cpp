@@ -75,7 +75,7 @@ jobs:
           path: release
           persist-credentials: false
       - name: Audit the release (run, jobs, files, Maven Central, signatures, provenance, bytecode)
-        uses: bernardladenthin/actions/java/audit-publication@8588590dd153790c78a1cce1bfc0014cc7187452 # v1.2.5
+        uses: bernardladenthin/actions/java/audit-publication@947a1d2e3ca73f2a8e993e7423a263c595afd806 # v1.2.6
         with:
           tag: ${{ env.TAG }}
           root: release
