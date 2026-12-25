@@ -5495,6 +5495,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"cohere2", spec(tiny_model_spec::swa(16, "jllama-c-api-every-tensor-cohere2"))},
         {"domyn_edge", spec(tiny_model_spec::domyn_edge(8, "jllama-c-api-every-tensor-domyn"))},
         {"gemma4", spec(tiny_model_spec::gemma4(8, "jllama-c-api-every-tensor-gemma4"))},
+        {"gemma4_ple", spec(tiny_model_spec::gemma4_ple(8, "jllama-c-api-every-tensor-gemma4-ple"))},
         {"rwkv7", spec(tiny_model_spec::rwkv7("jllama-c-api-every-tensor-rwkv7"))},
         {"rwkv6", spec(tiny_model_spec::rwkv6("jllama-c-api-every-tensor-rwkv6"))},
         {"mamba", spec(tiny_model_spec::recurrent("jllama-c-api-every-tensor-mamba"))},
@@ -5744,7 +5745,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
                                            sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
                                            sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
-                                           sweep_case{"glm_loop"}, sweep_case{"plamo2"}),
+                                           sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}),
                          sweep_case_name);
 
 namespace {
@@ -6088,6 +6089,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     // shared expert), Apertus v1.5 (an output layer smaller than the vocabulary) and Ergo (a dense lead block, its
     // experts and shared expert), architectures added after b12622 that never had to pass a scale on.
     expect_weight_scales_applied(tiny_model_spec::gemma4(8, "jllama-c-api-scales-gemma4"));
+    expect_weight_scales_applied(tiny_model_spec::gemma4_ple(8, "jllama-c-api-scales-gemma4-ple"));
     expect_weight_scales_applied(tiny_model_spec::domyn_edge(8, "jllama-c-api-scales-domyn"));
     expect_weight_scales_applied(tiny_model_spec::swa(16, "jllama-c-api-scales-cohere2"));
     expect_weight_scales_applied(tiny_model_spec::qwen3vl("jllama-c-api-scales-qwen3vl"));
@@ -9704,6 +9706,135 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
     }
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+// The per-layer embeddings of Gemma 4's small models (E2B, E4B): a table with one slice per layer for every token,
+// added to a projection of the token's embedding; each layer multiplies its slice into a gate of its own output.
+TEST(CApiGemma4, EachLayerReadsItsOwnSliceOfThePerLayerEmbeddings) {
+    // With the norm of every layer's contribution but one at zero, only that layer's slice of the table and of the
+    // projection reaches the answer: another value in its slice changes it, one in any other layer's slice leaves it
+    // as it was, bit for bit.
+    const tiny_model_spec spec = tiny_model_spec::gemma4_ple(8, "jllama-c-api-gemma4-ple-slices");
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    // the answer with the contribution of layer `live` alone, the slice of layer `changed` (-1: none) negated in
+    // `tensor`
+    const auto answer = [&](int live, const std::string &tensor, int changed) {
+        const std::string copy =
+            with_tensors_rewritten(path, "jllama-c-api-gemma4-ple-slice", [&](const std::string &name, ggml_tensor *t) {
+                if (name_ends_with(name, ".post_norm.weight") &&
+                    name != "blk." + std::to_string(live) + ".post_norm.weight") {
+                    std::memset(t->data, 0, ggml_nbytes(t));
+                }
+                if (changed < 0 || name != tensor) {
+                    return;
+                }
+                // the table: a row per token with the layers' slices one after the other; the projection: a row per
+                // value
+                const bool table = name == "per_layer_token_embd.weight";
+                const int64_t row = t->ne[0];
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    if ((table ? i % row : i / row) / spec.n_embd_per_layer == changed) {
+                        static_cast<float *>(t->data)[i] *= -1.0f;
+                    }
+                }
+            });
+        EXPECT_FALSE(copy.empty());
+        const json result = scored_answer(copy);
+        std::error_code ignored;
+        std::filesystem::remove(copy, ignored);
+        return result;
+    };
+    for (int live = 0; live < spec.n_layer; ++live) {
+        const json reference = answer(live, "", -1);
+        ASSERT_FALSE(reference.is_null());
+        for (const char *tensor : {"per_layer_token_embd.weight", "per_layer_model_proj.weight"}) {
+            for (int changed = 0; changed < spec.n_layer; ++changed) {
+                SCOPED_TRACE(std::string(tensor) + ", layer " + std::to_string(live) + " live, slice " +
+                             std::to_string(changed) + " changed");
+                if (changed == live) {
+                    EXPECT_NE(answer(live, tensor, changed), reference);
+                } else {
+                    EXPECT_EQ(answer(live, tensor, changed), reference);
+                }
+            }
+        }
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiGemma4, ThePerLayerEmbeddingsReadOnDemandAnswerAsTheLoadedOnes) {
+    // --lazy-mode on leaves the per-layer table in the file and reads the rows of a batch's tokens; the table is the
+    // one tensor of the generator's models llama.cpp reads that way. "off" loads it whole, whatever the load mode.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::gemma4_ple(8, "jllama-c-api-gemma4-ple-lazy"));
+    ASSERT_FALSE(path.empty());
+    const auto answer = [&](const std::vector<std::string> &args, bool lazy) {
+        std::string log;
+        jllama_model *model = load_with_log(path, args, log);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return json();
+        }
+        EXPECT_EQ(log.find("enabling prefetch for 'per_layer_token_embd.weight'") != std::string::npos, lazy) << log;
+        const json result = greedy_completion(model, 8);
+        jllama_model_free(model);
+        return result.at("completion_probabilities");
+    };
+    const json loaded = answer({"--lazy-mode", "off", "-lv", "4"}, false);
+    ASSERT_FALSE(loaded.is_null());
+    EXPECT_EQ(answer({"--lazy-mode", "on", "-lv", "4"}, true), loaded);
+    EXPECT_EQ(answer({"--lazy-mode", "on", "--load-mode", "none", "-lv", "4"}, true), loaded);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiGemma4, TheQuantizerKeepsThePerLayerProjectionInF32) {
+    // the projection to the per-layer embeddings stays F32 by its name; the table, the gates and the projections back
+    // take the type asked for. Every row is a multiple of a Q8_0 block, so it is the name that decides.
+    tiny_model_spec spec = tiny_model_spec::gemma4_ple(8, "jllama-c-api-gemma4-ple-quant");
+    spec.n_embd_per_layer = 32;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(
+        path, {"per_layer_token_embd.weight", "blk.0.inp_gate.weight", "blk.0.proj.weight", "blk.0.attn_q.weight"},
+        {"per_layer_model_proj.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiGemma4, AModelWithPerLayerEmbeddingsSeesAnImage) {
+    // An image's rows have no token: each takes the per-layer row of token 0, next to rows of text in the same batch
+    // or in a batch of their own (-b 4: the picture's four rows).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::gemma4_ple(8, "jllama-c-api-gemma4-ple-image"));
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-gemma4-ple-image-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    const auto answer = [&](const std::vector<uint8_t> &picture, const char *batch) {
+        return with_loaded(path, {"--mmproj", mmproj, "-b", batch}, [&](jllama_model *model) {
+            const std::string marker = media_marker_of(model);
+            const json request = {{"prompt", media_prompt("one " + marker + " now", json::array({base64_of(picture)}))},
+                                  {"n_predict", 8},
+                                  {"n_probs", 3},
+                                  {"temperature", 0}};
+            return completion_of(model, request.dump());
+        });
+    };
+    const json whole = answer(bmp_1x2(2, blue, red), "128");
+    ASSERT_FALSE(whole.empty());
+    // "one ", the picture's four rows, " now"
+    EXPECT_EQ(whole.at("tokens_evaluated").get<int>(), 4 + 4 + 4);
+    const json pieces = answer(bmp_1x2(2, blue, red), "4");
+    ASSERT_FALSE(pieces.empty());
+    expect_same_greedy_answer(whole, pieces);
+    const json other = answer(bmp_1x2(2, red, blue), "128");
+    ASSERT_FALSE(other.empty());
+    EXPECT_GT(max_difference(top_logprobs_of(whole), top_logprobs_of(other)), 1e-3) << "another picture, one answer";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
 }
 
 // Domyn Edge (b12568, #32559): sliding-window layers with RoPE and heads half as wide, full-attention
@@ -23755,6 +23886,33 @@ static void a_dspark_draft_without_a_device_reads_its_targets_features_on_the_ta
 // In a process of its own, so that the server's device is RPC0 whatever ran before.
 TEST(CApiInkling2, ADSparkDraftWithoutADeviceReadsItsTargetsFeaturesOnTheTargetsDevice) {
     in_a_process_of_its_own(&a_dspark_draft_without_a_device_reads_its_targets_features_on_the_targets_device);
+}
+
+// Gemma 4's per-layer inputs are computed once, next to the first layer, and every layer reads its slice of them. With
+// a layer split the slices of the other device's layers are copied there; until b13711 (#31793) a slice was a strided
+// view, whose copy took the rows of every layer. A loopback RPC server (serving the CPU) is the second device.
+static void a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as_on_one() {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::gemma4_ple(8, "jllama-c-api-gemma4-ple-rpc"));
+    ASSERT_FALSE(path.empty());
+    const std::string request = probe_request("Hello there, how are you", 12);
+    const json alone = answer_of_file(path, {}, request);
+    ASSERT_FALSE(alone.is_null());
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    for (const char *layers : {"1", "2", "3", "99"}) { // the last layers go to the server, "99" every one
+        SCOPED_TRACE(layers);
+        const json split =
+            answer_of_file(path, {"--rpc", server.endpoint(), "--device", "RPC0", "-ngl", layers}, request);
+        ASSERT_FALSE(split.is_null());
+        expect_same_greedy_answer(alone, split);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// In a process of its own, so that the server's device is RPC0 whatever ran before.
+TEST(CApiGemma4, AModelWithPerLayerEmbeddingsSplitOverTwoDevicesAnswersAsOnOne) {
+    in_a_process_of_its_own(&a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as_on_one);
 }
 
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {

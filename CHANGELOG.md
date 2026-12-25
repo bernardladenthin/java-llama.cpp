@@ -789,6 +789,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **Build toolchain:** the Windows CUDA module is built with the CUDA 13.5.1 archives (13.5.0 before; the Linux job
   takes the newest 13.5 package by itself), and the Linux aarch64 and s390x libraries in the manylinux_2_28 images of
   2026-12-19, which bring no new compiler or C library.
+- **llama.cpp b13712** (from b13711, one upstream commit): the OpenCL backend has a faster kernel for the max pooling
+  over blocks of 128 values, which picks the blocks of MiniMax-M3's sparse attention (#35794); a device that cannot
+  compile it keeps the generic one. Not measured on a GPU (TODO.md). The patch series applies unchanged.
+- **llama.cpp b13711** (from b13710, one upstream commit): Gemma 4's small models (E2B, E4B) split over several GPUs
+  copy only the per-layer inputs of the layers on the other device (#31793); not measured on GPUs (TODO.md). The patch
+  series applies unchanged.
 - **llama.cpp b13710** (from b13706, four upstream commits). vllm-sr's Decision 3.0 (`vllm-d3`) reads videos in
   `/v1/systemone` (#35240): `LlamaModel.handleSystemOne`, `jllama_systemone` and the native server take `"videos"`, or
   `video_url` parts of a state of chat messages, decoded by `ffmpeg` or by the application's `VideoDecoder`

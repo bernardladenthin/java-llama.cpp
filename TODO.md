@@ -351,6 +351,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13711-b13712 bump (2026-12-25)**: not measured on a GPU -- OpenCL's subgroup kernel for a max POOL_2D of
+  128x1 (#35794), on Adreno (not A6x) and Intel; MiniMax-M3's sparse attention is its one caller.
+- **From the b13710-b13711 bump (2026-12-25)**: not measured -- the smaller copies between two GPUs of a Gemma 4
+  E2B/E4B split by layers (#31793); a loopback RPC server holds the answer only.
 - **From the b13706-b13710 bump (2026-12-25)**: not measured on a GPU -- SYCL's softmax fix (#35708) and the two
   opt-in flash-attention paths for Xe2 (`GGML_SYCL_FA_DPAS_F16_KV`, `GGML_SYCL_FA_DPAS_Q8_0_RETILE`, #32486), and
   CONV_3D over Qualcomm's binary kernels on an Adreno X2 (#32269).
