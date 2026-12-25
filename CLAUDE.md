@@ -3129,6 +3129,8 @@ little-endian WAV writer (`tts_wav.hpp`), the JSON/token/embedding transforms, a
 which is where an endian bug in *our* code could hide. Model-backed **Java** tests are deliberately
 **not** run under emulation (a JVM + GGUF inference under `qemu-user` is slow and flaky); the Java↔JNI
 boundary uses host-native array copies (endian-transparent), so the C++ gate covers the actual risk.
+The job runs as four parts (`ctest -I <part>,,4`, every fourth test), since the whole suite took 5 h 20 min
+of GitHub's 6 h in one job (run 50306113858), with two hours per test: two speech sweeps took 57 minutes each.
 `-DGGML_OPENMP=OFF` sidesteps cross-libgomp issues (ggml uses its own `std::thread` pool).
 `-DGGML_NATIVE=OFF` switches VXE off for everything outside the variant modules, which carry their
 own `-march`; **do not pass `-DGGML_VXE=ON`**: ggml then adds VXE2 to every variant, the `z13` one

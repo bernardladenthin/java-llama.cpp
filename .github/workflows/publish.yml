@@ -2885,8 +2885,15 @@ jobs:
         run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
   test-cpp-linux-s390x:
-    name: C++ Tests Linux s390x (big-endian, qemu)
+    name: C++ Tests Linux s390x (big-endian, qemu, part ${{ matrix.part }} of 4)
     needs: startgate
+    strategy:
+      fail-fast: false
+      matrix:
+        # ctest -I <part>,,4: every fourth test from the part's number on, so the four parts are the
+        # whole suite (the numbers are the same in every part: one build configuration). The 4 is in
+        # the name above and in the ctest call below too.
+        part: [1, 2, 3, 4]
     # The full C++ unit suite on IBM Z (BIG-ENDIAN) under qemu-user -- the big-endian correctness
     # gate for our helpers and serializers (the little-endian WAV writer, the JSON/token/embedding
     # transforms, the JNI helpers). Same toolchain as build-linux-s390x (clang-18 against the
@@ -2924,10 +2931,11 @@ jobs:
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_TESTING=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"
       - name: Verify llama.cpp patches are applied
         run: .github/verify-patches-applied.sh
-      # Two tests at a time: under qemu the suite took 2.3 h serially (run 47910034581) and more than 4.5 h
-      # once the Fish/Drama-3 speech sweeps were added (run 47967987702), against the job's 6 h
+      # Two tests at a time, in four parts: the whole suite took 5 h 20 min in one job (run 50306113858,
+      # 1601 tests), against the 6 h GitHub gives a job. Two speech sweeps (fish_s2_clone_blk,
+      # qwen3tts_icl_enc) took 57 minutes each there, hence two hours per test.
       - name: Run C++ unit tests under qemu-s390x (big-endian gate)
-        run: ctest --test-dir llama/build --no-tests=error --timeout 3600 --output-on-failure -j 2
+        run: ctest --test-dir llama/build -I ${{ matrix.part }},,4 --no-tests=error --timeout 7200 --output-on-failure -j 2
 
   test-cpp-windows-x86_64:
     name: C++ Tests Windows 2025 x86_64 (clang)
