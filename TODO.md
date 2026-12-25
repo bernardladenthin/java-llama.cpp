@@ -227,9 +227,9 @@ point at the first ID.
 - [ ] **A6** app bug vs spec R8.2: every picked model is current-model.gguf, so "re-open if different" never fires; modelName never compared.
 - [ ] **A8** spec gap: R12.1 "in either order" impossible (projector picker only before the model).
 - [ ] **A9** test-gap: no minified (R8) build runs on a device (connectedDebugAndroidTest only). Audit detail: testBuildType set to a minified type.
-- [ ] **A10** test-gap: API 28 floor never executed (emulators API 30); compile against platform 28 or an API 28 row.
+- [ ] **A10** test-gap: the AAR's API 28 floor never executed (its emulator job boots API 30); compile against platform 28 or an API 28 row.
 - [ ] **A14** doc/possible bug (low confidence): MediaRetrieverVideoDecoder returns no video when METADATA_KEY_VIDEO_FRAME_COUNT missing (Matroska/WebM?); rotation branch untested. Audit detail: fall back to getFrameAtTime with start() returning true.
-- [ ] **A15** test-gap (the app's spec R11.3): the LLM Service app has no unit tests -- no `app/src/test`, no `testImplementation`; its one test is the instrumented `ChatFlowInstrumentedTest`. Candidates from `android-llmservice/requirements.md` ("Known coverage gaps"): the `SessionStore` JSON round trip, `flagForActiveTags`, the `GenerationSettings` defaults and reset, the history trimming of `regenerate`, the log cap at `MAX_LOG_LINES`.
+- [ ] **A15** test-gap (the app's spec R11.3): the LLM Service app has no unit tests -- no `app/src/test`, no `testImplementation`; its only tests are instrumented (`ChatFlowInstrumentedTest`, `LanguagePickerInstrumentedTest`). Candidates from `android-llmservice/requirements.md` ("Known coverage gaps"): the `SessionStore` JSON round trip, `flagForActiveTags`, the `GenerationSettings` defaults and reset, the history trimming of `regenerate`, the log cap at `MAX_LOG_LINES`.
 
 #### MM -- Multimodal + video decoder (agent 36)
 

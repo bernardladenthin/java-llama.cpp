@@ -36,23 +36,28 @@ Structure (mirrors the consumer-test's plumbing):
   AGP 9.0" (`app/build.gradle.kts` line 7). The Compose compiler plugin still applies
   separately and its 2.4.21 pin exceeds AGP's 2.2.10 floor, so no other version changed.
 - **`app/build.gradle.kts`** — `namespace`/`applicationId` `net.ladenthin.android.llmservice`,
-  `minSdk 28` (AAR floor), `compileSdk 37.1` (raised from 35 — Compose/lifecycle/activity AAR
-  metadata requires it; Compose 1.13 the minor level 37.1, set with the `compileSdk { version =
-  release(37) { minorApiLevel = 1 } }` block), `targetSdk 36` (Google Play's floor for app updates since
-  2026-08-31), Jetpack Compose, `androidx.appcompat` (only for
-  the per-app language API), ABIs `arm64-v8a` + `x86_64`. Depends on `net.ladenthin:llama-android` +
+  `minSdk 33`, `compileSdk 37.2` (the newest stable platform; Compose 1.13 needs at least 37.1; a
+  minor level is set with the `compileSdk { version = release(37) { minorApiLevel = 2 } }` block),
+  `targetSdk 37` (what it changes, checked against the app, is in the comment there), Jetpack Compose, ABIs `arm64-v8a` + `x86_64`. Depends on `net.ladenthin:llama-android` +
   `net.ladenthin:llama-kotlin` at `-PjllamaVersion=<reactor version>` (defaults to the reactor's own
   version, read from the root `pom.xml`: the app needs API no release has yet, so a hand build needs both
   in mavenLocal). The release `signingConfig` reads an **upload keystore** (env vars
   `JLLAMA_UPLOAD_STORE_FILE` / `_STORE_PASSWORD` / `_KEY_ALIAS` / `_KEY_PASSWORD`, or the matching `-P`
   props) and **falls back to debug signing** when none is set, so forks/PRs/local builds stay green.
+- **Current platform, no legacy.** The app is an example of the newest standard: a platform API is
+  used directly instead of an AndroidX backport, and raising `minSdk` for one is fine. Only the
+  **AAR** (`llama-android/`) and the `.github/android-consumer-test` fixture that tests it stay at
+  API 28. The emulator job's `api-level` must be at least the app's `minSdk`.
 - **i18n:** every UI string is a resource; translations ship for **13 languages**
   (`values-{de,es,fr,it,pt,ru,tr,ar,hi,zh-rCN,ja,ko}/strings.xml` + default English), listed in
   `res/xml/locales_config.xml` and `Languages.kt`. The flag dropdown switches language in-app via
-  `AppCompatDelegate.setApplicationLocales` (AppCompat `autoStoreLocales` service persists it;
-  `MainActivity` extends `AppCompatActivity`, theme `Theme.LlmService` = AppCompat DayNight). The
+  `LocaleManager.applicationLocales` (the system persists it and recreates the activity). The
   ViewModel survives the locale-change recreation, so the chat isn't lost. `app_name` ("LLM Service")
   is the one string deliberately NOT translated.
+- **Light / dark:** Compose takes `lightColorScheme()` / `darkColorScheme()` by the device's mode
+  (`MaterialTheme` without a scheme is always light), and `Theme.LlmService` (the platform's
+  `DeviceDefault.DayNight` without an action bar) has the same background as window background
+  (`values/colors.xml`, `values-night/colors.xml`): change the scheme and the colors together.
 - **`ChatViewModel.kt`** — the logic: loads a `LlamaModel` (SAF `content://` copied into `filesDir`
   because llama.cpp mmaps a real path), streams via `generateChatFlow` and forwards the `GenerationSettings`
   sampling knobs to `InferenceParameters`; supports **stop** (`generation?.cancel()` — cancellation keeps
@@ -74,9 +79,11 @@ Structure (mirrors the consumer-test's plumbing):
   launches the activity with a preloaded model (bypassing the system SAF dialog, which only
   UiAutomator could drive), types a prompt, taps Send, asserts a non-empty streamed reply.
   Self-skips (JUnit `Assume`) when the adb-pushed model is absent.
+  **`LanguagePickerInstrumentedTest.kt`** picks a language in the flag menu and checks the system's
+  app language, the recreated activity and the surviving ViewModel; it needs no model.
 
 **Requirements / roadmap docs (keep in sync with the code).** The app has **no unit tests** for its
-logic (only the one on-device `ChatFlowInstrumentedTest` above), so
+logic (only the two on-device tests above), so
 [`android-llmservice/requirements.md`](requirements.md) is the **spec of record** —
 it enumerates, with stable `Rn.m` IDs, every feature the app implements today. Any change to app
 behavior must update `requirements.md` in the same commit (add/amend/retire a row); the roadmap of
@@ -102,7 +109,7 @@ native jobs; the test job fetches the draft model itself), so the installable ar
   installable **`.apk`**, and uploads them (`android-llmservice-aab` / `android-llmservice-apk`).
   **No emulator** — a flaky emulator can never block getting the APK.
 - **`test-android-llmservice`** — a **separate, non-gating** check that repeats the setup, then boots
-  the KVM x86_64 emulator and runs the Compose UI test via **`.github/run-android-llmservice-test.sh`**
+  the KVM x86_64 emulator (API 35) and runs the Compose UI tests via **`.github/run-android-llmservice-test.sh`**
   (adb-pushes the cached `AMD-Llama-135m` draft model, `connectedDebugAndroidTest`). It can go **red on
   its own** without stopping the build/artifacts; keep it **non-required** in branch protection to keep
   it optional (visible-but-non-blocking).

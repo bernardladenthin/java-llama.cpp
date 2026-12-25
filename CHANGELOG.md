@@ -549,15 +549,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `<matrix>.scale` is a source of the matmul, whose backward pass ignores it: such a model (FP8 and NVFP4
   conversions carry scales) trained without an error and with every gradient through a scaled weight off by
   its scale. It is refused now, naming the matmul (`CApiTrainer`, red without the check).
-- **The LLM Service app targets API 36** (`targetSdk`, from 35), the level Google Play requires of
-  every app update since 2026-08-31 (the extension ran to 2026-11-01), so the app can be updated in
-  the Play Store again; the AAR consumer fixture follows. Of what API 36 changes for an app that
-  targets it -- the predictive back gesture, orientation and resizability limits ignored on large
-  screens, edge-to-edge without an opt-out -- the app's code meets none: it has no back handler of
-  its own, no orientation lock, and enables edge-to-edge itself. Both projects build locally with it
-  (AAB, release APK with R8, androidTest APK); the emulator jobs still boot API 30, where the
-  targetSdk changes nothing at run time. `app_name`, translated on purpose into no language, is
-  marked `translatable="false"`, the one error the app's full lint reported.
+- **The LLM Service app needs Android 13 and targets Android 17** (`minSdk` 33 from 28, `targetSdk` 37 from 35,
+  `compileSdk` 37.2): an example on the current platform, without compatibility code. The language picker uses the
+  platform's `LocaleManager` (a language chosen before stays), `androidx.appcompat` and the launcher icons of Android 7
+  are gone, the icon has a themed layer, the UI follows the device's dark mode (it was light in a dark window before),
+  and data extraction rules keep the chat out of device-to-device transfers as well. `app_name`, translated on purpose
+  into no language, is marked `translatable="false"`. The AAR keeps API 28, and so does its consumer fixture, which
+  compiles against 37.2 and targets 37; the app's emulator job boots API 35 and also tests the language picker.
 - **sccache 0.20.0** (from 0.19.0) on every cached build: `SCCACHE_DL_VERSION` in `build.sh` (the
   Linux and container builds) and the Windows action, each archive pinned by the SHA-256 mozilla
   publishes next to it (0.19.0 stays pinned as the one to fall back to with `SCCACHE_DL_VERSION`).
@@ -610,7 +608,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `ossf/scorecard-action` v2.6.0, `github/codeql-action` v4.39.4 and `anthropics/claude-code-action`
   v1.0.286**, in step with the sibling repositories. The BOM brings Compose UI 1.13.0 and Material 3
   1.5.0, which need AGP 9.1 or newer and compile against the minor API level 37.1: `android-llmservice`
-  (and, to stay in step, the AAR consumer fixture) compile against 37.1 now, set with AGP's
+  (and, to stay in step, the AAR consumer fixture) compiled against 37.1 from then on (37.2 now, see above), set with AGP's
   `compileSdk { version = release(37) { minorApiLevel = 1 } }` block. That requirement was missed at
   first, and the app's two CI jobs failed their AAR-metadata check against 37.0 (run 45073054816).
 - **`anthropics/claude-code-action` v1.0.278**, in step with the sibling repositories.
