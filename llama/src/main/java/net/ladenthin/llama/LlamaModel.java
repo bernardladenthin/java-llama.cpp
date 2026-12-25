@@ -448,6 +448,48 @@ public class LlamaModel implements AutoCloseable {
     }
 
     /**
+     * The embeddings of several parts of one text, each with the whole text as its context.
+     *
+     * <p>The text is evaluated as a whole and pooled once per part ("late chunking"), so a sentence that says "it"
+     * is embedded knowing what the sentence before was about; {@link #embed(java.util.Collection)} of the same sentences
+     * embeds each on its own. A part covers every token its characters touch.
+     *
+     * <pre>{@code
+     * String text = "Berlin is the capital of Germany. It has 3.7 million inhabitants.";
+     * List<float[]> sentences = model.embedParts(text, Arrays.asList(TextPart.of(0, 33), TextPart.of(34, 65)));
+     * }</pre>
+     *
+     * <p>The model needs mean, cls or last pooling, and the text has to fit one physical batch
+     * ({@link net.ladenthin.llama.parameters.ModelParameters#setUbatchSize(int)}). llama.cpp cuts a text into at most
+     * 64 pieces per pass, so more than 32 ranges are answered in several passes over the text.
+     *
+     * @param text the text
+     * @param parts the parts; may be empty (returns an empty list)
+     * @return one embedding vector per part, in the order of {@code parts}
+     * @throws IllegalArgumentException when a part ends after the text
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: another pooling type,
+     *         a text that does not fit the physical batch, a single part of more pieces than a pass takes, or a
+     *         tokenizer that changes the text (an accent it removes), so that its characters cannot be found in the
+     *         tokens
+     * @throws net.ladenthin.llama.exception.LlamaException if the model was not loaded for embeddings (see
+     *         {@link net.ladenthin.llama.parameters.ModelParameters#enableEmbedding()}) or the native response cannot
+     *         be parsed
+     */
+    public List<float[]> embedParts(String text, List<net.ladenthin.llama.value.TextPart> parts) {
+        List<float[]> embeddings = new java.util.ArrayList<float[]>(parts.size());
+        for (List<net.ladenthin.llama.value.TextPart> pass : EMBEDDING_RESPONSE_PARSER.passesOf(parts)) {
+            String response = handleEmbeddings(EMBEDDING_RESPONSE_PARSER.toPartsRequestJson(text, pass), false);
+            List<float[]> vectors = EMBEDDING_RESPONSE_PARSER.parseParts(response);
+            if (vectors.size() != pass.size()) {
+                throw new LlamaException(
+                        "Expected " + pass.size() + " embeddings but the native response contained " + vectors.size());
+            }
+            embeddings.addAll(vectors);
+        }
+        return embeddings;
+    }
+
+    /**
      * Splits a text into the token ids of the model's vocabulary.
      *
      * @param prompt the text
@@ -1088,12 +1130,21 @@ public class LlamaModel implements AutoCloseable {
      * prompt object or typed content ({@code {"content": [{"type": "text"}, {"type": "image_url"}, ...]}}),
      * as for llama-server's {@code /embeddings}; images, audio and video need the model's projector.
      *
+     * <p>{@code "pool_groups"} (llama.cpp b13699) answers one embedding per group of ranges of one text instead of
+     * one for the text, all from one pass, so each part is embedded with the whole text as its context:
+     * {@code {"content": "Paris is the capital of France.", "pool_groups": [[[0, 5]], [[13, 20], [24, 30]]],
+     * "pool_unit": "byte"}} gives two rows. A range is {@code [start, end)} in tokens (the default, counted as
+     * {@link #handleTokenize(String, boolean, boolean)} with the special tokens does) or, with
+     * {@code "pool_unit": "byte"}, in bytes of the text's UTF-8. It needs mean, cls or last pooling, one text input
+     * and {@code oaiCompat} {@code false}, and cuts a text into at most 64 pieces. {@link #embedParts(String, List)}
+     * is its typed form.
+     *
      * @param paramsJson JSON string with embedding request
      * @param oaiCompat whether to format the response in OAI-compatible format
      * @return JSON response with embedding vectors
      * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: not valid JSON, neither
-     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"}, media the
-     *     model takes no projector for, or (with {@code oaiCompat}) a model whose pooling type is {@code none}
+     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"},
+     *     {@code "pool_groups"} that cannot be cut, media the model takes no projector for, or (with {@code oaiCompat}) a model whose pooling type is {@code none}
      * @throws net.ladenthin.llama.exception.LlamaException if the model was not loaded for embeddings or inference fails
      */
     public native String handleEmbeddings(String paramsJson, boolean oaiCompat);

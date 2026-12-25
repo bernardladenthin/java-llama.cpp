@@ -22,7 +22,7 @@ texts are not needed here.
 
 | Component | Version | Compiled into | SPDX | Texts | Source |
 |---|---|---|---|---|---|
-| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b13689 5f85959287ca8e7e9bdeff2b03508be33e384010 (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
+| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b13706 830f776cda5508e407b4fe307090337060b7b63e (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
 | nlohmann/json | 3.12.0 + vendor/nlohmann/json-deep-nesting.patch | library jars | MIT | `nlohmann-json` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/licenses/LICENSE-jsonhpp |
 | cpp-httplib | v0.72.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/24cb0499694fbd7ebcbb48fc1e3e45ed79ee273b/vendor/cpp-httplib/LICENSE |
 | BoringSSL (ssl + crypto; static; OPENSSL_NO_ASM) | 0.20261208.0 = c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94 | library jars except cpu-android-* and cpu-linux-s390x | Apache-2.0 | `boringssl` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/LICENSE |

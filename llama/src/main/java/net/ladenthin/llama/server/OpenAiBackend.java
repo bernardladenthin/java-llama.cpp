@@ -154,11 +154,12 @@ public interface OpenAiBackend {
     }
 
     /**
-     * Generate embeddings ({@code POST /v1/embeddings}). Requires the model to have been loaded in
+     * Generate embeddings ({@code POST /v1/embeddings} and {@code POST /embedding}). Requires the model to have been loaded in
      * embedding mode; otherwise the native call fails and the caller surfaces a server error.
      *
-     * @param request the parsed OpenAI {@code /v1/embeddings} request (must contain {@code "input"})
-     * @return the OpenAI embeddings response serialized as JSON
+     * @param request the parsed request; one that names its text {@code "input"} is answered in the OpenAI shape,
+     *     one that names it {@code "content"}, as {@code /embedding} passes every request, in llama.cpp's
+     * @return the embeddings response serialized as JSON
      * @throws IOException if generation fails in a way the caller should surface as a server error
      */
     String embeddings(JsonNode request) throws IOException;

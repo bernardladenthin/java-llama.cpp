@@ -17,7 +17,8 @@
 #include "base64.hpp"
 #include "json-schema-to-grammar.h"
 #include "imatrix-loader.h"
-#include "imatrix_engine.h" // file_refusal
+#include "../src/llama-ext.h" // LLAMA_MAX_POOL_SPANS
+#include "imatrix_engine.h"   // file_refusal
 #include "utils.hpp"
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
@@ -3392,6 +3393,42 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     return embd_result->embedding[0];
 }
 
+// The "pool_groups" of an embeddings request (b13699, #34451): one pooled row per group of token or byte ranges
+// of the one text input, instead of one per input. The checks and their messages are those of upstream's
+// handle_embeddings_impl, whose helpers cut the ranges into spans (parse_pool_groups). tokens is null when the
+// request holds several inputs or media.
+static void read_pool_groups(const jllama_context *jctx, const json &body, const json &prompt,
+                             task_response_type res_type, enum llama_pooling_type pooling, const llama_tokens *tokens,
+                             std::vector<int32_t> &span, std::vector<std::vector<int32_t>> &groups) {
+    if (res_type != TASK_RESPONSE_TYPE_NONE) {
+        throw jllama_invalid_request("\"pool_groups\" is only supported by the /embedding endpoint");
+    }
+    if (pooling != LLAMA_POOLING_TYPE_MEAN && pooling != LLAMA_POOLING_TYPE_CLS && pooling != LLAMA_POOLING_TYPE_LAST) {
+        throw jllama_invalid_request("\"pool_groups\" needs the server to be started with --pooling mean, cls or last");
+    }
+    if (tokens == nullptr) {
+        throw jllama_invalid_request("\"pool_groups\" needs exactly one text input");
+    }
+    const std::string unit = json_value(body, "pool_unit", std::string("token"));
+    if (unit != "token" && unit != "byte") {
+        throw jllama_invalid_request("\"pool_unit\" must be \"token\" or \"byte\"");
+    }
+    const bool bytes = unit == "byte";
+    if (bytes && !prompt.is_string()) {
+        throw jllama_invalid_request("\"pool_unit\": \"byte\" needs the input to be a string");
+    }
+    try {
+        std::vector<size_t> byte_offsets;
+        if (bytes) {
+            byte_offsets = tokens_byte_offsets(jctx->vocab, *tokens, prompt.get<std::string>());
+        }
+        parse_pool_groups(body.at("pool_groups"), tokens->size(), bytes ? &byte_offsets : nullptr, LLAMA_MAX_POOL_SPANS,
+                          span, groups);
+    } catch (const std::invalid_argument &e) {
+        throw jllama_invalid_request(e.what());
+    }
+}
+
 std::string embeddings(jllama_context *jctx, const std::string &body_text, bool oai_compat) {
     if (!jctx->params.embedding) {
         throw std::runtime_error(
@@ -3503,6 +3540,13 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
             throw jllama_invalid_request("Input content cannot be empty");
         }
     }
+    std::vector<int32_t> pool_span;
+    std::vector<std::vector<int32_t>> pool_groups;
+    if (body.contains("pool_groups")) {
+        const bool one_text = inputs.size() == 1 && inputs.front().files.empty();
+        read_pool_groups(jctx, body, prompt, res_type, meta.pooling_type,
+                         one_text ? &inputs.front().tokens.get_tokens() : nullptr, pool_span, pool_groups);
+    }
     auto rd = jctx->server.get_response_reader();
     std::vector<server_task> tasks;
     tasks.reserve(inputs.size());
@@ -3511,6 +3555,8 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
                                            server_tokens(inputs[i].tokens.get_tokens(), false), static_cast<int>(i),
                                            res_type));
         tasks.back().params.embd_normalize = embd_normalize;
+        tasks.back().pool.span = pool_span;
+        tasks.back().pool.groups = pool_groups;
         if (!inputs[i].files.empty()) {
             bool tokenized = false;
             try {

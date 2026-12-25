@@ -1882,6 +1882,39 @@ TEST(MuseToolCalls, ARequiredCallFollowsOneReasoningMessageAtMostAndSparkNamesIt
     EXPECT_THROW(parse_answer(spark, " to=other<|message|>" + MUSE_CALL), std::runtime_error);
 }
 
+TEST(MuseToolCalls, AnArgumentOfSeveralTypesKeepsTheTypeItsTextHas) {
+    // b13691 (#35590): an argument whose schema admits a string and other types was read as a string whatever its
+    // text -- null as "null", 42 as "42", an object as its text. A text that is a whole value of one of the other
+    // types is that value now, everything else a string.
+    common_chat_tool tool;
+    tool.name = "set_union";
+    tool.description = "a test tool";
+    tool.parameters = R"({"type":"object","properties":{
+        "name":{"type":["string","null"]},
+        "value":{"anyOf":[{"type":"object"},{"type":"string"},{"type":"array"}]},
+        "amount":{"type":["number","string","boolean"]}},"required":[]})";
+    const std::string tmpl = jllama_test::upstream_template("muse-glimmer.jinja");
+    ASSERT_FALSE(tmpl.empty());
+    common_chat_templates_inputs inputs = one_user_message({tool});
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    const common_chat_params params = apply_inputs(tmpl, "", inputs);
+    const auto call = [&params](const std::string &arg, const std::string &text) {
+        const common_chat_msg msg =
+            parse_answer(params, " to=set_union<|message|><atem:function_calls>\n<atem:invoke name=\"set_union\">\n"
+                                 "<atem:parameter name=\"" +
+                                     arg + "\">" + text + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        return msg.tool_calls.size() == 1 ? json::parse(msg.tool_calls.front().arguments).dump() : std::string();
+    };
+    EXPECT_EQ(call("name", "null"), R"({"name":null})");
+    EXPECT_EQ(call("name", "nullable"), R"({"name":"nullable"})");
+    EXPECT_EQ(call("value", R"({"a": 1})"), R"({"value":{"a":1}})");
+    EXPECT_EQ(call("value", "[1, 2]"), R"({"value":[1,2]})");
+    EXPECT_EQ(call("value", "{not valid json"), R"({"value":"{not valid json"})");
+    EXPECT_EQ(call("amount", "42"), R"({"amount":42})");
+    EXPECT_EQ(call("amount", "true"), R"({"amount":true})");
+    EXPECT_EQ(call("amount", "42 dollars"), R"({"amount":"42 dollars"})");
+}
+
 // ============================================================
 // K2 Horizon: a tool call that opens before the thought is closed (b12830, #32993)
 //

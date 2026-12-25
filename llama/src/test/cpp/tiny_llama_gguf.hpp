@@ -3388,6 +3388,51 @@ inline std::string write_tiny_muse_glimmer_mmproj_gguf(const std::string &prefix
     return f.write(prefix);
 }
 
+// A random Pixtral vision projector (tools/mtmd/models/pixtral.cpp) for the model above, in the shape of Mistral Small
+// 3.1's: patches of 8 x 8, a ViT of two layers 16 wide with RMS norms, 2D RoPE (heads of 8), a gated SiLU feed-forward
+// and no biases, then the merger -- an RMS norm, the 2 x 2 neighbours of the patch grid side by side (an im2col), a
+// matrix back to the width --, two adapter matrices into the model's N_EMBD, and the [IMG_BREAK] row that ends every
+// row of the picture but the last. A picture of w x h pixels is (w / 16) * (h / 16) + h / 16 - 1 rows. merge false
+// writes the original Pixtral: no merger, a row per patch.
+inline std::string write_tiny_pixtral_mmproj_gguf(const std::string &prefix = "jllama-mmproj-pixtral",
+                                                  bool merge = true) {
+    constexpr int PATCH = 8, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MID = 32;
+    gguf_file f("clip", 17, 4u * 1024 * 1024);
+    f.str("clip.projector_type", "pixtral");
+    f.flag("clip.has_vision_encoder", true);
+    f.flag("clip.use_silu", true);
+    f.u32("clip.vision.image_size", 128); // the longest side the converter takes
+    f.u32("clip.vision.patch_size", PATCH);
+    if (merge) {
+        f.u32("clip.vision.spatial_merge_size", 2);
+    }
+    clip_encoder_dims(f, "clip.vision", V_EMBD, V_FF, V_LAYER, N_EMBD, V_HEAD, 1e-5f);
+    clip_image_mean_std(f);
+    // value < 0: small noise; otherwise every element is value (norms)
+    const auto add = f.sigma_or_adder(0.1f);
+    add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
+    add("v.pre_ln.weight", {V_EMBD}, 1.0f);
+    for (int il = 0; il < V_LAYER; ++il) {
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        for (const char *n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            add(p + n + ".weight", {V_EMBD, V_EMBD}, -1);
+        }
+        add(p + "ln1.weight", {V_EMBD}, 1.0f);
+        add(p + "ln2.weight", {V_EMBD}, 1.0f);
+        add(p + "ffn_gate.weight", {V_EMBD, V_FF}, -1);
+        add(p + "ffn_up.weight", {V_EMBD, V_FF}, -1);
+        add(p + "ffn_down.weight", {V_FF, V_EMBD}, -1);
+    }
+    if (merge) {
+        add("mm.input_norm.weight", {V_EMBD}, 1.0f);
+        add("mm.patch_merger.weight", {4 * V_EMBD, V_EMBD}, -1);
+    }
+    add("mm.1.weight", {V_EMBD, MID}, -1);
+    add("mm.2.weight", {MID, N_EMBD}, -1);
+    add("v.token_embd.img_break", {N_EMBD}, -1);
+    return f.write(prefix);
+}
+
 // A random ultravox-style audio projector for the model above: a Whisper encoder (two
 // convolutions over a 16-bin mel spectrogram, one transformer layer of width 16 over the 1500
 // positions of a 30 s chunk), four frames stacked into one, and the projection to the model's
@@ -4155,7 +4200,11 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
 // pieces, and the three control tokens the pipeline looks up by text (<|pad|>, <|bos_before_voice|>,
 // <|audio_bos|>), no BOS or EOS added. The pipeline feeds no token back: the flow net in the mmproj
 // turns each hidden state into a latent, the Mimi decoder the latents into 24 kHz audio.
-inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama-pockettts") {
+// extra_pieces: further text pieces, after the words (the sentence marks a text is split at must be pieces);
+// tts_template: tokenizer.chat_template.tts, which prepares the text (Phonon's converter writes one).
+inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama-pockettts",
+                                             const std::vector<std::string> &extra_pieces = {},
+                                             const std::string &tts_template = "") {
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_LAYER = 2;
     gguf_file f("pockettts", 41);
     f.decoder_dims(4096, EMBD, N_LAYER, FF, N_HEAD, -1, true);
@@ -4171,6 +4220,9 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
     vocab.piece("\xE2\x96\x81", -2.0f, 1); // U+2581
     vocab.printable_ascii(-10.0f);
     vocab.sentencepiece_words({"hello", "world"});
+    for (const std::string &piece : extra_pieces) {
+        vocab.piece(piece, -2.0f, 1);
+    }
     vocab.piece("<|pad|>", 0.0f, 3);
     vocab.piece("<|bos_before_voice|>", 0.0f, 3);
     vocab.piece("<|audio_bos|>", 0.0f, 3);
@@ -4180,6 +4232,10 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
     f.flag("tokenizer.ggml.remove_extra_whitespaces", false);
     f.flag("tokenizer.ggml.add_bos_token", false);
     f.flag("tokenizer.ggml.add_eos_token", false);
+
+    if (!tts_template.empty()) {
+        f.str("tokenizer.chat_template.tts", tts_template.c_str());
+    }
 
     f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
     f.random("output_norm.weight", {EMBD}, 1.0f);

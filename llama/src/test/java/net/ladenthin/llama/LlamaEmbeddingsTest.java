@@ -7,8 +7,13 @@ package net.ladenthin.llama;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import net.ladenthin.llama.args.PoolingType;
 import net.ladenthin.llama.parameters.ModelParameters;
+import net.ladenthin.llama.value.TextPart;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -263,5 +268,63 @@ public class LlamaEmbeddingsTest {
                 embedding.length,
                 "nomic-embed-text-v1.5 must return a " + TestConstants.NOMIC_EMBED_DIM + "-dim vector");
         assertEmbeddingValid(embedding, PoolingType.MEAN);
+    }
+
+    /**
+     * The parts of one text through the real tokenizer: a sentence's
+     * vector depends on the text around it, and 40 parts take two passes over the text and are those of
+     * one pass each. A part that ends after the text is refused before the native call.
+     */
+    @Test
+    public void testEmbedPartsOfOneText() {
+        String nomicPath = TestConstants.resolveModelProperty(
+                TestConstants.PROP_NOMIC_MODEL_PATH, TestConstants.DEFAULT_NOMIC_MODEL_PATH);
+        Assumptions.assumeTrue(
+                nomicPath != null && new File(nomicPath).exists(), "Nomic model file not found at " + nomicPath);
+        model = new LlamaModel(new ModelParameters()
+                .setModel(nomicPath)
+                .setCtxSize(512)
+                .setBatchSize(512)
+                .setUbatchSize(512)
+                .setGpuLayers(Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL))
+                .setFit(false)
+                .enableEmbedding());
+        String first = "Berlin is the capital of Germany.";
+        String second = "It has 3.7 million inhabitants.";
+        String text = first + " " + second;
+        TextPart secondPart = TextPart.of(first.length() + 1, text.length());
+
+        List<float[]> parts = model.embedParts(text, Arrays.asList(TextPart.of(0, first.length()), secondPart));
+
+        assertEquals(2, parts.size());
+        for (float[] part : parts) {
+            assertEquals(TestConstants.NOMIC_EMBED_DIM, part.length);
+            assertEmbeddingValid(part, PoolingType.MEAN);
+        }
+        assertTrue(dot(parts.get(0), parts.get(1)) < 0.999, "the two sentences have the same vector");
+        assertTrue(
+                dot(parts.get(1), model.embed(second)) < 0.999,
+                "the second sentence does not know the first: its vector is that of the sentence alone");
+        List<TextPart> forty = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            forty.add(i % 2 == 0 ? TextPart.of(0, first.length()) : secondPart);
+        }
+        List<float[]> twoPasses = model.embedParts(text, forty);
+        assertEquals(40, twoPasses.size());
+        for (int i = 0; i < 40; i++) {
+            assertArrayEquals(parts.get(i % 2), twoPasses.get(i), 1e-4f, "part " + i);
+        }
+        assertTrue(model.embedParts(text, Collections.<TextPart>emptyList()).isEmpty());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> model.embedParts(text, Collections.singletonList(TextPart.of(0, text.length() + 1))));
+    }
+
+    private static double dot(float[] a, float[] b) {
+        double sum = 0;
+        for (int i = 0; i < a.length; i++) {
+            sum += (double) a[i] * b[i];
+        }
+        return sum;
     }
 }

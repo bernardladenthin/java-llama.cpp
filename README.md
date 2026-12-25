@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13689](https://img.shields.io/badge/llama.cpp-%23b13689-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13689)  
+[![llama.cpp b13706](https://img.shields.io/badge/llama.cpp-%23b13706-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13706)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -943,6 +943,15 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
 }
 ```
 
+`embedParts` embeds the parts of one text with the whole text as their context ("late chunking"): a sentence that
+says "it" is embedded knowing what the sentence before was about. The text is evaluated once and pooled per part.
+It needs mean, cls or last pooling, and the text has to fit one physical batch (`setUbatchSize`).
+
+```java
+String text = "Berlin is the capital of Germany. It has 3.7 million inhabitants.";
+List<float[]> sentences = model.embedParts(text, Arrays.asList(TextPart.of(0, 33), TextPart.of(34, 65)));
+```
+
 ### Kolibri-1 (Aleph Alpha)
 
 [Kolibri-1](https://huggingface.co/Aleph-Alpha/Kolibri-1) is Aleph Alpha's 78B-parameter Mixture-of-Experts
@@ -1175,6 +1184,18 @@ a JSON response, matching the HTTP server's contract:
 `handleCompletions`, `handleCompletionsOai`, `handleChatCompletions`, `handleInfill`,
 `handleEmbeddings` (its second argument, `oaiCompat`, selects the OpenAI response format).
 
+`embedParts` (see "Embeddings & Reranking") is the typed form of an embeddings request with `pool_groups`, which
+embeds several parts of one text in one pass, each with the whole
+text as its context, and answers one row per group of `[start, end)` ranges (tokens, or bytes with
+`pool_unit`; mean, cls or last pooling, at most 64 pieces, not in the OpenAI format):
+
+```java
+model.handleEmbeddings(
+        "{\"content\": \"Paris is the capital of France.\","
+                + " \"pool_groups\": [[[0, 5]], [[13, 20], [24, 30]]], \"pool_unit\": \"byte\"}",
+        false);
+```
+
 `handleTokenize(String content, boolean addSpecial, boolean withPieces)` and `handleDetokenize(int... tokens)`
 take plain arguments and return the JSON response of the server's `/tokenize` and `/detokenize` routes.
 They read the text of a control token (`<s>`, `<|im_start|>`, ...) as that token; to tokenize untrusted
@@ -1305,6 +1326,7 @@ built-in WebUI" below). It serves:
 | `POST /v1/chat/completions` | `LlamaModel.streamChatCompletion` (streaming SSE) / `chatComplete` (blocking) |
 | `POST /v1/completions` | `LlamaModel.streamCompletionsOai` (streaming SSE) / `handleCompletionsOai` (blocking) |
 | `POST /v1/embeddings` (requires `--embedding`) | `LlamaModel.handleEmbeddings` |
+| `POST /embedding` | the same request in llama.cpp's own response shape, the route for `pool_groups` |
 | `POST /v1/rerank` (requires `--reranking`) | `LlamaModel.handleRerank` (reshaped to `results`/`data` with `usage`; a request with TEI's `texts` is answered as TEI's bare `[{index, score[, text]}]` array, `text` on `return_text`, as upstream; the query and each document are a string or `{"text": string or [strings]}`, as upstream reads them since llama.cpp b11820, and one with an `image` -- which upstream ranks through the projector -- is a `400` rather than its text alone; `NativeServer` serves upstream's route with images) |
 | `POST /infill` | `LlamaModel.handleInfill` (fill-in-the-middle autocomplete) |
 | `POST /v1/audio/speech` | a `SpeechBackend` handed to the server (`new OpenAiCompatServer(model, config, textToSpeech)`; on the command line `--tts-model <gguf> --tts-mmproj <gguf>`): `input`, `voice`, `lang`, `response_format` `wav` / `pcm`, and every field of `/tts` (`speed` and `loudness` included, b12431); `501` without one |

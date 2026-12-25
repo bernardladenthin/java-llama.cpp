@@ -351,6 +351,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13689-b13706 bump (2026-12-24)**: not measured on a GPU -- Vulkan on AMD's proprietary driver from 26.12.1
+  (#35074) and on NVIDIA DGX/RTX Spark under Windows
+  (#35049); OpenCL's GET_ROWS over Q8_0 (#32204) and POOL_2D (#35763) on Adreno; and the start of a mixture of experts
+  whose experts stay on the CPU, no longer prefetched (#35518). Pixtral's im2col kernel has contiguous strides now
+  (#35525); the CPU never read them, so the generated projector (`CApiPixtral`) cannot be red, and which backend
+  needed them upstream does not say.
 - **From the b13685-b13689 bump (2026-12-24)**: not measured -- the Vulkan module's integer matmuls on an Intel Xe2 GPU
   with Mesa (#35560: Arc B series, Lunar Lake); and GLM-5.4 (#35707) with a real GGUF or against its reference
   implementation (`CApiGlmLoop` holds either pass alone to GLM-5.2; which keys the second pass drops, and the two
