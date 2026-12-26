@@ -788,7 +788,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (see "Fixed").
 - **Build toolchain:** the Windows CUDA module is built with the CUDA 13.5.1 archives (13.5.0 before; the Linux job
   takes the newest 13.5 package by itself), and the Linux aarch64 and s390x libraries in the manylinux_2_28 images of
-  2026-12-19, which bring no new compiler or C library.
+  2026-12-26, which bring no new compiler or C library. The load test of the three Linux CPU jars on RHEL 8 runs in
+  UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **llama.cpp b13721** (from b13712, nine upstream commits, all in the GPU backends; none measured on a GPU, TODO.md).
   SYCL: flash attention reads a cache that several sequences share itself instead of leaving the operation to the CPU
   (#33487), quantized matrix products of large weights run in a kernel that needs no F16 copy of the weight (#32750),
