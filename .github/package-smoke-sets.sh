@@ -20,16 +20,19 @@
 # natives profile builds one per row; a missing one means a row without a build), and so does a
 # target without any jar.
 #
-# Usage: package-smoke-sets.sh <llama/target> <deps-dir> <out-dir>
+# Usage: package-smoke-sets.sh <llama/target> <deps-dir> <out-dir> [without-macos|macos]
 #   <llama/target>  directory holding llama-<v>.jar and the llama-<v>-<classifier>.jar natives jars
 #   <deps-dir>      the classes jar's runtime dependencies as jars (mvn dependency:copy-dependencies)
 #   <out-dir>       output directory; one subdirectory per smoke target, plus glibc-floor/
+#   without-macos   every set but macos-aarch64 (the `package` job, which has no macOS jar)
+#   macos           the macos-aarch64 set alone (the `package-macos` job)
 set -euo pipefail
 
 TARGET_DIR="${1:?usage: package-smoke-sets.sh <llama/target> <deps-dir> <out-dir>}"
 DEPS_DIR="${2:?usage: package-smoke-sets.sh <llama/target> <deps-dir> <out-dir>}"
 OUT_DIR="${3:?usage: package-smoke-sets.sh <llama/target> <deps-dir> <out-dir>}"
 CHECK="$(dirname "$0")/check-natives.py"
+SELECTION="${4:-}"
 
 fail() {
     echo "::error::$*" >&2
@@ -45,6 +48,12 @@ deps_count="$(find "$DEPS_DIR" -maxdepth 1 -name '*.jar' | wc -l)"
 mkdir -p "$OUT_DIR"
 
 targets="$(python3 "$CHECK" smoke-targets)"
+case "$SELECTION" in
+    "") ;;
+    without-macos) targets="$(grep -v '^macos-' <<< "$targets")" ;;
+    macos) targets="$(grep '^macos-' <<< "$targets")" ;;
+    *) fail "unknown selection '$SELECTION' -- without-macos or macos" ;;
+esac
 [ -n "$targets" ] || fail "check-natives.py smoke-targets printed no target"
 for target in $targets; do
     set_dir="$OUT_DIR/$target"
@@ -60,6 +69,8 @@ for target in $targets; do
     find "$set_dir" -maxdepth 1 -name 'llama-*.jar' -exec basename {} \; | sort | sed 's/^/  /'
 done
 echo "$(wc -w <<< "$targets") smoke set(s) in $OUT_DIR"
+
+[ "$SELECTION" != macos ] || exit 0
 
 floor="$(python3 "$CHECK" floor-set)"
 [ -n "$floor" ] || fail "check-natives.py floor-set printed no classifier"

@@ -5517,6 +5517,10 @@ std::vector<generated_architecture> generated_architectures() {
         {"llama4", spec(tiny_model_spec::llama4("jllama-c-api-every-tensor-llama4"))},
         {"lfm2", []() { return write_tiny_lfm2_gguf("jllama-c-api-every-tensor-lfm2"); }},
         {"quark", spec(tiny_model_spec::quark(8, "jllama-c-api-every-tensor-quark"))},
+        {"granite", spec(tiny_model_spec::granite("jllama-c-api-every-tensor-granite"))},
+        {"granite_moe", spec(tiny_model_spec::granite_moe("jllama-c-api-every-tensor-granite-moe"))},
+        // without a control token every projection goes through its zero adapter, so its adapters are read too
+        {"granite_switch", spec(tiny_model_spec::granite_switch("jllama-c-api-every-tensor-granite-switch"))},
     };
 }
 
@@ -5735,18 +5739,18 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     std::filesystem::remove(path, ec);
 }
 
-INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
-                         ::testing::Values(sweep_case{"llama"}, sweep_case{"llama_moe"}, sweep_case{"qwen3vl"},
-                                           sweep_case{"apertus"}, sweep_case{"hy_v3"}, sweep_case{"cohere2"},
-                                           sweep_case{"domyn_edge"}, sweep_case{"gemma4"}, sweep_case{"rwkv7"},
-                                           sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
-                                           sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
-                                           sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
-                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
-                                           sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
-                                           sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
-                                           sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}),
-                         sweep_case_name);
+INSTANTIATE_TEST_SUITE_P(
+    Architectures, CApiEveryTensor,
+    ::testing::Values(sweep_case{"llama"}, sweep_case{"llama_moe"}, sweep_case{"qwen3vl"}, sweep_case{"apertus"},
+                      sweep_case{"hy_v3"}, sweep_case{"cohere2"}, sweep_case{"domyn_edge"}, sweep_case{"gemma4"},
+                      sweep_case{"rwkv7"}, sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
+                      sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"}, sweep_case{"ergo"},
+                      sweep_case{"olmo2"}, sweep_case{"inkling2"}, sweep_case{"deepseek2"}, sweep_case{"grovemoe"},
+                      sweep_case{"qwen1"}, sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
+                      sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"}, sweep_case{"glm_loop"},
+                      sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"}, sweep_case{"granite_moe"},
+                      sweep_case{"granite_switch"}),
+    sweep_case_name);
 
 namespace {
 // A projector of the generator for the sweep below: its text model, the projector, the load options and the media
@@ -6103,6 +6107,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     // GLM-5.4 (b13688): the layers of the loop run twice over one set of weights and scales
     expect_weight_scales_applied(tiny_model_spec::glm_dsa("jllama-c-api-scales-glm-dsa"));
     expect_weight_scales_applied(tiny_model_spec::glm_loop(8, "jllama-c-api-scales-glm-loop"));
+    expect_weight_scales_applied(tiny_model_spec::granite_moe("jllama-c-api-scales-granite-moe"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -9583,7 +9588,7 @@ std::string with_attention_outputs_zeroed(const std::string &src, const std::str
                                           const std::set<int> &layers) {
     return with_tensors_rewritten(src, prefix, [&](const std::string &name, ggml_tensor *t) {
         for (const int il : layers) {
-            if (name == "blk." + std::to_string(il) + ".attn_output.weight") {
+            if (name == jllama_test::block(il) + "attn_output.weight") {
                 std::memset(t->data, 0, ggml_nbytes(t));
             }
         }
@@ -9723,7 +9728,7 @@ TEST(CApiGemma4, EachLayerReadsItsOwnSliceOfThePerLayerEmbeddings) {
         const std::string copy =
             with_tensors_rewritten(path, "jllama-c-api-gemma4-ple-slice", [&](const std::string &name, ggml_tensor *t) {
                 if (name_ends_with(name, ".post_norm.weight") &&
-                    name != "blk." + std::to_string(live) + ".post_norm.weight") {
+                    name != jllama_test::block(live) + "post_norm.weight") {
                     std::memset(t->data, 0, ggml_nbytes(t));
                 }
                 if (changed < 0 || name != tensor) {
@@ -10712,6 +10717,62 @@ TEST(CApiPlamo2, TheRotationIsAsWideAsTheHeadUnlessTheFileSaysOtherwise) {
     ASSERT_TRUE(none.contains("completion_probabilities")) << none.dump();
     EXPECT_EQ(answer(8).at("completion_probabilities"), none.at("completion_probabilities"));
     EXPECT_GT(largest_logprob_difference(answer(4), none), 1e-3) << "rope.dimension_count is not read";
+}
+
+// Granite (archs "granite", "granitemoe" and "graniteswitch"): the llama decoder with four scales, its mixture of
+// experts, and Granite Switch, whose LoRA adapters a control token of the prompt turns on. That the scales and the
+// adapters compute what they should is held over llama.h in test_granite.cpp; here the server's half.
+TEST(CApiGranite, EveryGraniteAnswersAndRestoresItsSlot) {
+    // the prompt of Granite Switch starts with a control token, which its cached and its restored slot have to keep
+    const auto request = [](const char *prompt) {
+        return json{{"prompt", prompt}, {"temperature", 0}, {"n_predict", 16}, {"n_probs", 3}}.dump();
+    };
+    const struct {
+        tiny_model_spec spec;
+        std::string request;
+    } rows[] = {
+        {tiny_model_spec::granite("jllama-c-api-granite"), request("Hello there")},
+        {tiny_model_spec::granite_moe("jllama-c-api-granite-moe"), request("Hello there")},
+        {tiny_model_spec::granite_switch("jllama-c-api-granite-switch"), request("<|adapter_a|>Hello there")},
+    };
+    for (const auto &row : rows) {
+        SCOPED_TRACE(row.spec.arch);
+        const std::string path = write_tiny_llama_gguf(row.spec);
+        ASSERT_FALSE(path.empty());
+        ASSERT_NO_FATAL_FAILURE(expect_answers_and_restores_its_slot(
+            path, "granite", row.spec.arch, {},
+            {"granite.bin", row.request, {"cache_n", "prompt_n"}, {"cache_n", "prompt_n"}, true, true, true, true}));
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
+TEST(CApiGranite, AControlTokenOfThePromptTurnsItsAdapterOn) {
+    // The control token of a prompt is one token and turns its adapter on: the two adapters and no adapter give three
+    // answers, each the same in one batch and one token at a time, with flash attention and without.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::granite_switch("jllama-c-api-granite-control"));
+    ASSERT_FALSE(path.empty());
+    std::vector<json> answers;
+    for (const char *control : {"<|adapter_a|>", "<|adapter_b|>", "#"}) {
+        SCOPED_TRACE(control);
+        const std::string request = probe_request(std::string("Yellow paint, ") + control + "how are you", 4);
+        expect_whole_and_token_by_token_alike(path, request, true);
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers.push_back(completion_of(model, request));
+        jllama_model_free(model);
+        ASSERT_TRUE(answers.back().contains("completion_probabilities")) << answers.back().dump();
+        EXPECT_EQ(answers.back().at("tokens_evaluated").get<int>(), 26) << "the control token is not one token";
+    }
+    EXPECT_GT(largest_logprob_difference(answers[0], answers[1]), 1e-2);
+    EXPECT_GT(largest_logprob_difference(answers[0], answers[2]), 1e-2);
+    EXPECT_GT(largest_logprob_difference(answers[1], answers[2]), 1e-2);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiGranite, TwoSlotsAtOnceAnswerAsEachAlone) {
+    expect_two_slots_alike_in_both_caches(tiny_model_spec::granite_switch("jllama-c-api-granite-slots"));
 }
 
 // GLM-5.2 (arch "glm-dsa", tiny_model_spec::glm_dsa): the latent attention of deepseek2 behind DeepSeek's sparse
@@ -13333,6 +13394,43 @@ TEST(CApiSystemOne, ANemotronDecisionAnswersAtItsMaskToken) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSystemOne, AGraniteSwitchDecisionIsAnsweredByItsAdapter) {
+    // Granite Switch with a "decision" adapter (decision type "granite-switch"): its "systemone" template opens the
+    // question with the adapter's control token, and the answer is read over the option labels A, B, ... at the end.
+    // With the adapters all zero the same file answers with other probabilities, so the adapter is on. Coverage.
+    tiny_model_spec spec = tiny_model_spec::granite_switch("jllama-c-api-granite-decision");
+    spec.decision_type = "granite-switch";
+    spec.n_ctx_train = 1024;
+    spec.systemone_template = "State: {{ state | tojson }}\n<|adapter_a|> DECISION\n{{ instructions | tojson }}\n"
+                              "{% for o in options %}{{ o.label }}: {{ o.key }}\n{% endfor %}Answer: ";
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const std::string without = with_tensors_rewritten(path, "jllama-c-api-granite-decision-without",
+                                                       [](const std::string &name, ggml_tensor *t) {
+                                                           if (name.find(".lora_") != std::string::npos) {
+                                                               std::memset(t->data, 0, ggml_nbytes(t));
+                                                           }
+                                                       });
+    ASSERT_FALSE(without.empty());
+    std::vector<json> routes;
+    for (const std::string &file : {path, without}) {
+        jllama_model *model = load_tiny(file, {"-c", "1024"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        at_scope_exit free_model([model]() { jllama_model_free(model); });
+        Owned response;
+        ASSERT_EQ(jllama_systemone(model, nemotron_request("The parcel arrived damaged.").c_str(), &response.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        routes.push_back(json::parse(response.str()).at("answers").at("route").at("probabilities"));
+        ASSERT_EQ(routes.back().size(), 3u) << response.str();
+        EXPECT_NEAR(sum_of(routes.back()), 1.0, 1e-4);
+    }
+    EXPECT_NE(routes[0], routes[1]) << "the template's control token turned no adapter on";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(without, ignored);
 }
 
 TEST(CApiSystemOne, ANemotronDecisionReadsTheSpellingOfItsControlTokensInTheRequestAsText) {
@@ -22984,7 +23082,7 @@ TEST(CApiMoe, ALoraWhoseExpertCountDiffersFromTheModelsIsRefused) {
     const auto write_lora = [&](int64_t n_expert, const std::string &name) {
         jllama_test::tiny_lora lora("llama", 11, 4.0f);
         for (int il = 0; il < spec.n_layer; ++il) {
-            lora.adapt("blk." + std::to_string(il) + ".ffn_down_exps.weight", {spec.n_ff, 4, n_expert},
+            lora.adapt(jllama_test::block(il) + "ffn_down_exps.weight", {spec.n_ff, 4, n_expert},
                        {4, spec.n_embd, n_expert});
         }
         return lora.write_to(jllama_test::unique_temp_path("jllama-moe-lora-" + name, ".gguf").string());
@@ -23425,7 +23523,7 @@ TEST(CApiImatrix, AMixtureOfExpertsGetsACountPerExpert) {
     ASSERT_EQ(imatrix_of(model, text, imatrix), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto entries = imatrix_entries(imatrix);
     for (int layer = 0; layer < spec.n_layer; ++layer) {
-        const std::string p = "blk." + std::to_string(layer) + ".";
+        const std::string p = jllama_test::block(layer);
         ASSERT_EQ(entries.count(p + "ffn_up_exps.weight.in_sum2"), 1u);
         EXPECT_EQ(entries.at(p + "ffn_up_exps.weight.in_sum2"), int64_t{spec.n_embd} * spec.n_expert);
         EXPECT_EQ(entries.at(p + "ffn_up_exps.weight.counts"), spec.n_expert);
@@ -26910,7 +27008,7 @@ std::string write_tiny_lora_for_paths() {
     jllama_test::tiny_lora lora("llama", 7, 4.0f, 4u * 1024 * 1024);
     for (int il = 0; il < N_LAYER; ++il) {
         for (const char *name : {"attn_k", "attn_v"}) {
-            lora.adapt("blk." + std::to_string(il) + "." + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
+            lora.adapt(jllama_test::block(il) + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
         }
     }
     return lora.write("jllama-c-api-utf8-lora");
@@ -29230,6 +29328,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"), "GATED_DELTA_NET"},
         {"glm_dsa", tiny_model_spec::glm_dsa("jllama-c-api-train-glm-dsa"), "MUL_MAT_ID"},
         {"glm_loop", tiny_model_spec::glm_loop(8, "jllama-c-api-train-glm-loop"), "MUL_MAT_ID"},
+        {"granite_moe", tiny_model_spec::granite_moe("jllama-c-api-train-granite-moe"), "MUL_MAT_ID"},
+        {"granite_switch", tiny_model_spec::granite_switch("jllama-c-api-train-granite-switch"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
         // the LayerNorm of GPT-NeoX: llama.cpp's saver would also drop its hidden_activation key (TODO.md)
         {"gptneox", tiny_model_spec::gptneox("jllama-c-api-train-gptneox"), "NORM"},
@@ -29337,7 +29437,8 @@ TEST(CApiTrainer, AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresTh
 
 TEST(CApiTrainer, TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain) {
     // the check of patches/0044 refuses no graph the backward pass can be built for: sliding-window and
-    // full attention with norms on the heads (Domyn Edge), an MTP block (HY-V3) and Qwen3-VL's text model
+    // full attention with norms on the heads (Domyn Edge), an MTP block (HY-V3), Qwen3-VL's text model and Granite's
+    // scales
     const struct {
         const char *name;
         tiny_model_spec spec;
@@ -29345,6 +29446,7 @@ TEST(CApiTrainer, TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain) {
         {"domyn", tiny_model_spec::domyn_edge(8, "jllama-c-api-train-domyn")},
         {"hy_v3", tiny_model_spec::mtp("jllama-c-api-train-hy")},
         {"qwen3vl", tiny_model_spec::qwen3vl("jllama-c-api-train-qwen3vl")},
+        {"granite", tiny_model_spec::granite("jllama-c-api-train-granite")},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-trains");
     for (const auto &row : rows) {
@@ -29379,7 +29481,7 @@ TEST(CApiTrainer, ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention) {
     for (int il = 0; il < spec.n_layer; ++il) {
         for (const char *weight : {"attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a_mqa", "attn_kv_a_norm",
                                    "attn_k_b", "attn_v_b", "attn_output", "ffn_down"}) {
-            const std::string name = "blk." + std::to_string(il) + "." + weight + ".weight";
+            const std::string name = jllama_test::block(il) + weight + ".weight";
             ASSERT_EQ(output.count(name), 1u) << name;
             EXPECT_NE(output.at(name), input.at(name)) << name << " was not trained";
         }
@@ -29409,7 +29511,7 @@ TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
     const size_t q_rows = static_cast<size_t>(spec.n_head * spec.head_dim);
     const size_t kv_rows = static_cast<size_t>(spec.n_head_kv * spec.head_dim);
     for (int il = 0; il < spec.n_layer; ++il) {
-        const std::string name = "blk." + std::to_string(il) + ".attn_qkv.weight";
+        const std::string name = jllama_test::block(il) + "attn_qkv.weight";
         ASSERT_EQ(output.count(name), 1u) << name;
         const auto &before = input.at(name);
         const auto &after = output.at(name);

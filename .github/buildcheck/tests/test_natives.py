@@ -53,18 +53,25 @@ def sign_uploads(classifiers=WINDOWS, overwrite=True, if_no_files_found="error")
                                                          if_no_files_found=if_no_files_found)]
 
 
+def packaging_jobs(package_needs, targets=TARGETS, macos_needs="[package, build]"):
+    """`package` and `package-macos`, each uploading the smoke sets of its platforms."""
+    def sets(macos):
+        return [line for t in targets if t.startswith("macos-") == macos
+                for line in upload("llama-smoke-" + t, f"smoke-sets/{t}/")]
+    return [("package", package_needs, sets(False)), ("package-macos", macos_needs, sets(True))]
+
+
 def jobs(rows=ROWS, package_needs="[build, sign-windows-natives]", set_targets=TARGETS, run_targets=TARGETS,
-         sign=None, sign_needs="[build]", consumer_needs=None):
+         sign=None, sign_needs="[build]", consumer_needs=None, macos_needs="[package, build]", other=()):
     """The workflow of the checks; `consumer_needs` adds a job `consumer` that downloads a Windows natives
     artifact (the shape of the Windows Java test job)."""
     build = [line for r in rows for line in upload("natives-" + r["classifier"])]
-    sets = [line for t in set_targets for line in upload("llama-smoke-" + t, f"smoke-sets/{t}/")]
     smoke = [line for t in run_targets for line in download("llama-smoke-" + t)]
     consumer = [] if consumer_needs is None else [("consumer", consumer_needs,
                                                    download("natives-cpu-windows-aarch64"))]
-    return workflow.parse(workflow_text([("build", None, build), ("other", None, [])] + consumer + [
-        ("sign-windows-natives", sign_needs, sign_uploads() if sign is None else sign),
-        ("package", package_needs, sets), ("smoke", "[package]", smoke)]))
+    return workflow.parse(workflow_text([("build", None, build), ("other", None, list(other))] + consumer + [
+        ("sign-windows-natives", sign_needs, sign_uploads() if sign is None else sign)]
+        + packaging_jobs(package_needs, set_targets, macos_needs) + [("smoke", "[package-macos]", smoke)]))
 
 
 def matrix_jobs(targets, download_name="llama-smoke-${{ matrix.target }}"):
@@ -72,11 +79,10 @@ def matrix_jobs(targets, download_name="llama-smoke-${{ matrix.target }}"):
     rows = "\n".join(f"          - {{ target: {t}, runner: ubuntu-latest }}" for t in targets)
     body = ["    strategy:", "      matrix:", "        include:", rows, "    steps:"] + download(download_name)
     build = [line for r in ROWS for line in upload("natives-" + r["classifier"])]
-    sets = [line for t in TARGETS for line in upload("llama-smoke-" + t, f"smoke-sets/{t}/")]
-    return workflow.parse(workflow_text([("build", None, build), ("sign-windows-natives", "build", sign_uploads()),
-                                         ("package", "[build, sign-windows-natives]", sets),
-                                         ("smoke", "package", body),
-                                         ("smoke-macos", "package", download("llama-smoke-macos-aarch64"))]))
+    return workflow.parse(workflow_text([("build", None, build), ("sign-windows-natives", "build", sign_uploads())]
+                                        + packaging_jobs("[build, sign-windows-natives]")
+                                        + [("smoke", "package", body),
+                                           ("smoke-macos", "package-macos", download("llama-smoke-macos-aarch64"))]))
 
 
 def floor_jobs(targets, upload_set=True, download_name="llama-glibc-floor"):
@@ -173,13 +179,32 @@ class ConsumerTest(unittest.TestCase):
         self.assertIn("publish.yml: package does not wait for build, which uploads natives-cpu-linux-x86-64 -- add it to "
                       "package's needs", failures)
 
+    def test_the_macos_jar_is_packaged_by_a_job_of_its_own(self):
+        # its build is waited for by package-macos, which needs no wait of `package` for it
+        self.assertEqual(natives.check_workflow(ROWS, jobs(macos_needs="[other]")),
+                         ["publish.yml: package-macos does not wait for build, which uploads "
+                          "natives-metal-macos-aarch64 -- add it to package-macos's needs"])
+        self.assertEqual(natives.check_workflow(ROWS, jobs(set_targets=TARGETS[:1] + TARGETS[2:])),
+                         ["publish.yml package-macos smoke-set uploads: missing macos-aarch64"])
+        without = {name: job for name, job in jobs().items() if name != "package-macos"}
+        self.assertEqual(natives.check_workflow(ROWS, without), ["publish.yml has no `package-macos` job"])
+
+    def test_package_waits_for_no_macos_runner(self):
+        failure = ["publish.yml: package waits for other, which runs on a macOS runner -- without one, package and "
+                   "every smoke run behind it are skipped; package-macos or the publish jobs wait for it"]
+        needs = "[build, sign-windows-natives, other]"
+        # a job of the workflow and a caller of the reusable one, which passes the runner as an input
+        for line in ("    runs-on: macos-15", "      runs-on: macos-26"):
+            self.assertEqual(natives.check_workflow(ROWS, jobs(package_needs=needs, other=[line])), failure)
+            self.assertEqual(natives.check_workflow(ROWS, jobs(other=[line], macos_needs="[build, other]")), [])
+        self.assertEqual(natives.check_workflow(ROWS, jobs(package_needs=needs, other=["    # runs-on: macos-15"])), [])
+
     def test_package_may_wait_transitively(self):
-        sets = [line for t in TARGETS for line in upload("llama-smoke-" + t, f"smoke-sets/{t}/")]
         smoke = [line for t in TARGETS for line in download("llama-smoke-" + t)]
         wf = workflow_text([("build", None, [line for r in ROWS for line in upload("natives-" + r["classifier"])]),
                             ("sign-windows-natives", "build", sign_uploads()),
-                            ("mid", "[build, sign-windows-natives]", []), ("package", "mid", sets),
-                            ("smoke", "package", smoke)])
+                            ("mid", "[build, sign-windows-natives]", [])] + packaging_jobs("mid")
+                           + [("smoke", "package-macos", smoke)])
         self.assertEqual(natives.check_workflow(ROWS, workflow.parse(wf)), [])
 
     def test_the_sign_job_re_uploads_every_windows_row_with_overwrite(self):
@@ -229,9 +254,9 @@ class ConsumerTest(unittest.TestCase):
     def test_a_list_without_windows_needs_no_sign_job(self):
         linux = [r for r in ROWS if not r["directory"].startswith("Windows/")]
         wf = workflow_text([("build", None, [line for r in linux for line in upload("natives-" + r["classifier"])]),
-                            ("package", "build", [line for t in TARGETS[:2]
-                                                  for line in upload("llama-smoke-" + t, f"smoke-sets/{t}/")]),
-                            ("smoke", "package", [line for t in TARGETS[:2] for line in download("llama-smoke-" + t)])])
+                            *packaging_jobs("build", TARGETS[:2]),
+                            ("smoke", "package-macos",
+                             [line for t in TARGETS[:2] for line in download("llama-smoke-" + t)])])
         self.assertEqual(natives.check_workflow(linux, workflow.parse(wf)), [])
         self.assertIn("publish.yml has no `sign-windows-natives` job", natives.check_workflow(ROWS, workflow.parse(wf)))
 

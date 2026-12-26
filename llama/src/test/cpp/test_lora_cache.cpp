@@ -59,7 +59,7 @@ std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned s
     static const unsigned run_id = std::random_device{}();
     tiny_lora lora(arch, seed, static_cast<float>(LORA_RANK), 4u * 1024 * 1024);
     for (int il = 0; il < N_LAYER; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
+        const std::string p = jllama_test::block(il);
         for (const char *name : {"attn_k", "attn_v"}) {
             lora.adapt(p + name + ".weight", {N_EMBD, LORA_RANK}, {LORA_RANK, N_HEAD_KV * HEAD_DIM});
         }

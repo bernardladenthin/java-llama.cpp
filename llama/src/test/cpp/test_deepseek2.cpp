@@ -179,7 +179,7 @@ std::vector<Vec> reference(const Gguf &m, const std::vector<llama_token> &tokens
         }
     }
     for (int il = 0; il < n_layer; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
+        const std::string p = jllama_test::block(il);
         const ggml_tensor *k_b = m.t(p + "attn_k_b.weight"); // {nope, kv_lora, n_head}
         const ggml_tensor *v_b = m.t(p + "attn_v_b.weight"); // {kv_lora, v, n_head}
         std::vector<Vec> q(n), k_nope(n), k_pe(n), v(n);

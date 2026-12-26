@@ -10,7 +10,8 @@ the smoke sets) or has to repeat it, and each repetition is checked here:
   * publish.yml         a build job uploads natives-<classifier> for every row and no other,
                         `package` waits for each of them (else it packages without that build) and
                         uploads a smoke set llama-smoke-<target> per smoke target, and every smoke
-                        target is launched by a job that downloads its set
+                        target is launched by a job that downloads its set; for the macOS row both
+                        are `package-macos`'s, and `package` waits for no job on a macOS runner
   * LlamaLoader         LIBRARY_BACKENDS / MODULE_BACKENDS know every backend of their kind (else a
                         jar ships and never loads), and OPT_IN_BACKENDS names exactly the backends
                         the optin column declares (else an opt-in jar takes over silently, or an
@@ -51,6 +52,10 @@ SIGN_JOB = "sign-windows-natives"
 # A job-level key sits at the four-space indent of the job body (`    if:`); a step's `if:` is deeper.
 JOB_CONDITION = re.compile(r"^    if:")
 SMOKE_EXCLUDED_TREES = ("Linux/s390x",)
+# The macOS jar is packaged by a job of its own, so that a missing macOS runner does not skip `package`
+# and every smoke run behind it (CLAUDE.md, "macOS arm64"): `package` waits for no job on such a runner.
+MACOS_PACKAGE_JOB = "package-macos"
+MACOS_RUNNER = re.compile(r"^\s+runs-on:\s*macos-")
 
 # `package` uploads each smoke set alone, as llama-smoke-<target>, for the smoke jobs; a matrix row
 # is a flow mapping that starts with its target.
@@ -264,9 +269,15 @@ def check_platform(natives, platform_pom_text):
     return compare("llama-platform/pom.xml", [r["classifier"] for r in natives if r["platform"] == "yes"], deps)
 
 
+def packaging_job(classifier_or_target):
+    """The job that packages a natives jar and uploads the smoke set of its platform."""
+    return MACOS_PACKAGE_JOB if re.search(r"(^|-)macos-", classifier_or_target) else "package"
+
+
 def check_workflow(natives, jobs):
-    """The build jobs upload natives-<classifier> for every row, `package` waits for each of them and
-    uploads llama-smoke-<target> per smoke target, and every target is downloaded by a smoke job."""
+    """The build jobs upload natives-<classifier> for every row, the row's packaging job (`package`, for
+    macOS `package-macos`) waits for each of them and uploads llama-smoke-<target> per smoke target, every
+    target is downloaded by a smoke job, and `package` waits for no job on a macOS runner."""
     from actionlib.common import workflow  # here, not at the top: smoke-targets/smoke-set need no actionlib
     uploads = {}
     for job in jobs.values():
@@ -277,19 +288,30 @@ def check_workflow(natives, jobs):
     package = jobs.get("package")
     if package is None:
         return failures + ["publish.yml has no `package` job"]
-    waited_for = workflow.closure(jobs, "package")
+    packagers = sorted({"package"} | {packaging_job(r["classifier"]) for r in natives})
+    missing = [name for name in packagers if name not in jobs]
+    if missing:
+        return failures + [f"publish.yml has no `{name}` job" for name in missing]
+    waited_for = {name: workflow.closure(jobs, name) for name in packagers}
     for classifier, uploaders in sorted(uploads.items()):
+        packager = packaging_job(classifier)
         for job in sorted(uploaders):
-            if job not in waited_for:
-                failures.append(f"publish.yml: package does not wait for {job}, which uploads natives-{classifier} "
-                                f"-- add it to package's needs")
+            if job not in waited_for.get(packager, ()):
+                failures.append(f"publish.yml: {packager} does not wait for {job}, which uploads natives-{classifier} "
+                                f"-- add it to {packager}'s needs")
+    failures += [f"publish.yml: package waits for {name}, which runs on a macOS runner -- without one, package and "
+                 f"every smoke run behind it are skipped; {MACOS_PACKAGE_JOB} or the publish jobs wait for it"
+                 for name in sorted(waited_for["package"])
+                 if name in jobs and any(MACOS_RUNNER.match(line) for line in jobs[name].lines)]
     failures += check_signing(natives, jobs, uploads)
     targets = smoke_targets(natives)
-    uploaded = {n[len(SMOKE_ARTIFACT):] for n in package.uploads() if n.startswith(SMOKE_ARTIFACT)}
-    failures += compare("publish.yml package smoke-set uploads", targets, uploaded)
+    for name in packagers:
+        uploaded = {n[len(SMOKE_ARTIFACT):] for n in jobs[name].uploads() if n.startswith(SMOKE_ARTIFACT)}
+        failures += compare(f"publish.yml {name} smoke-set uploads",
+                            [t for t in targets if packaging_job(t) == name], uploaded)
     launched = set()
     for job in jobs.values():
-        if job.name != "package":
+        if job.name not in packagers:
             launched |= smoke_downloads(job)
     failures += compare("publish.yml smoke runs (a job downloading llama-smoke-<target>)", targets, launched)
     for r in modules(natives):
