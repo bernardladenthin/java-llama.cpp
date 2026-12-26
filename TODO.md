@@ -351,6 +351,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13722-b13723 bump (2026-12-26)**: not measured on a GPU -- Vulkan's `GATED_DELTA_NET` with one subgroup
+  reduction per token (#35618). It reorders the sums, so an answer may differ from b13722's by rounding.
 - **From the b13712-b13721 bump (2026-12-26)**: not measured on a GPU -- SYCL's flash attention over K/V row lists
   (#33487; a unified cache with several slots reaches it), its dense ESIMD product for quantized weights of 16M values
   and more (#32750, on by default on Xe2 and Xe-HPC; `GGML_SYCL_DENSE_ESIMD_MAX_COLS=0` turns it off), the XMX kernels on

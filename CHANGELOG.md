@@ -795,6 +795,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **Tests:** the model generator (`tiny_llama_gguf.hpp`) makes every tensor and array key in one place and names its
   shared values (weight spread, norm epsilon, token types, BOS/EOS); each of 731 generated files is byte for byte the
   one before.
+- **llama.cpp b13723** (from b13722, one upstream commit): the Vulkan backend computes the gated delta net of Qwen3-Next,
+  Qwen3.5 and Kimi Linear with one reduction per token instead of two (#35618; upstream measured 9 to 41 percent less
+  time for a prompt's gated delta net on two NVIDIA GPUs). Not measured here (TODO.md). The patch series applies unchanged.
 - **llama.cpp b13722** (from b13721, one upstream commit): a Granite or Granite Switch model whose residual or embedding
   scale is 1 no longer computes that multiplication (#35790); the answers are the same. The patch series applies
   unchanged. The C++ tests generate Granite, its mixture of experts and Granite Switch now.
