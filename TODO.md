@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13712-b13721 bump (2026-12-26)**: not measured on a GPU -- SYCL's flash attention over K/V row lists
+  (#33487; a unified cache with several slots reaches it), its dense ESIMD product for quantized weights of 16M values
+  and more (#32750, on by default on Xe2 and Xe-HPC; `GGML_SYCL_DENSE_ESIMD_MAX_COLS=0` turns it off), the XMX kernels on
+  Panther Lake and Wildcat Lake (#35073) and the reused graphs (#35122); OpenCL's Qwen4 paths on an Adreno X2 (#35464)
+  and its POOL_1D (#35878); Vulkan's BF16 flash attention without cooperative matrix 2 (#35710).
 - **From the b13711-b13712 bump (2026-12-25)**: not measured on a GPU -- OpenCL's subgroup kernel for a max POOL_2D of
   128x1 (#35794), on Adreno (not A6x) and Intel; MiniMax-M3's sparse attention is its one caller.
 - **From the b13710-b13711 bump (2026-12-25)**: not measured -- the smaller copies between two GPUs of a Gemma 4

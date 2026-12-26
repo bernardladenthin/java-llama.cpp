@@ -789,6 +789,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **Build toolchain:** the Windows CUDA module is built with the CUDA 13.5.1 archives (13.5.0 before; the Linux job
   takes the newest 13.5 package by itself), and the Linux aarch64 and s390x libraries in the manylinux_2_28 images of
   2026-12-19, which bring no new compiler or C library.
+- **llama.cpp b13721** (from b13712, nine upstream commits, all in the GPU backends; none measured on a GPU, TODO.md).
+  SYCL: flash attention reads a cache that several sequences share itself instead of leaving the operation to the CPU
+  (#33487), quantized matrix products of large weights run in a kernel that needs no F16 copy of the weight (#32750),
+  the XMX kernels run on Panther Lake and Wildcat Lake (#35073), the graph is reused in shared compute buffers (#35122),
+  and a mask shared by several sequences is no longer read past its end (#35355). OpenCL: faster prompt processing of
+  Qwen4 on Adreno (#35464), and `POOL_1D` runs on the GPU (#35878). Vulkan: a flash attention shader
+  casts its BF16 values before it adds them (#35710). The patch series applies unchanged.
 - **llama.cpp b13712** (from b13711, one upstream commit): the OpenCL backend has a faster kernel for the max pooling
   over blocks of 128 values, which picks the blocks of MiniMax-M3's sparse attention (#35794); a device that cannot
   compile it keeps the generic one. Not measured on a GPU (TODO.md). The patch series applies unchanged.
