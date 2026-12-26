@@ -404,6 +404,18 @@ struct tiny_model_spec {
     bool grove_mirror = false;
     float grove_experts_factor = 1.0f;
     float grove_chunk_factor = 1.0f;
+    // Granite (archs "granite", "granitemoe" and "graniteswitch"): the logits divided by logit_scale, the output of
+    // every sublayer multiplied by residual_scale, the token embedding by embedding_scale, and the attention's scores
+    // by attention_scale instead of 1/sqrt(head_dim). 0 writes no key (logit_scale is one llama.cpp requires).
+    float logit_scale = 0.0f;
+    float residual_scale = 0.0f;
+    float embedding_scale = 0.0f;
+    float attention_scale = 0.0f;
+    // graniteswitch: the control tokens that turn on the embedded LoRA adapters, one adapter of rank switch_rank
+    // each, and the tokens the model embeds in their place.
+    std::vector<std::string> switch_tokens = {};
+    std::vector<int32_t> switch_substitutes = {};
+    int switch_rank = 4;
     // plamo2: rope.dimension_count when above 0; the converter writes none
     uint32_t rope_dimension_count = 0;
     // glm-dsa and glm-loop: per trunk layer, 1 scores the keys with an indexer of its own ("full"), 0 reads the keys
@@ -702,6 +714,41 @@ struct tiny_model_spec {
         spec.n_layer = 4;
         spec.n_head_kv = 2;
         spec.experts(4, 1);
+        return spec;
+    }
+
+    // Granite (arch "granite"): the llama decoder with four scales, here powers of two, so that a scale folded into
+    // the weights is the same number.
+    static tiny_model_spec granite(const std::string &prefix = "jllama-granite") {
+        tiny_model_spec spec = of("granite", prefix);
+        spec.n_head_kv = 2;
+        spec.logit_scale = 0.5f;
+        spec.residual_scale = 0.5f;
+        spec.embedding_scale = 2.0f;
+        spec.attention_scale = 0.5f;
+        return spec;
+    }
+
+    // Granite with a mixture of four experts behind a softmax router and a shared expert (arch "granitemoe"). Top-2.
+    static tiny_model_spec granite_moe(const std::string &prefix = "jllama-granite-moe") {
+        tiny_model_spec spec = granite(prefix);
+        spec.arch = "granitemoe";
+        spec.experts(4, 2);
+        return spec;
+    }
+
+    // Granite Switch (arch "graniteswitch"), in the layout of upstream's converter (GraniteSwitchModel in conversion/
+    // granite.py): Granite with one QKV matrix and two LoRA adapters inside the model, stacked behind a zero adapter
+    // at slot 0. A control token turns its adapter on for itself and every token after it (an attention head without
+    // weights finds it in the KV cache), and another token is embedded in its place. The adapters are drawn after
+    // every other tensor, so granite() with fused_qkv has the same weights.
+    static tiny_model_spec granite_switch(const std::string &prefix = "jllama-granite-switch") {
+        tiny_model_spec spec = granite(prefix);
+        spec.arch = "graniteswitch";
+        spec.fused_qkv = true;
+        spec.switch_tokens = {"<|adapter_a|>", "<|adapter_b|>"};
+        spec.switch_substitutes = {'#', '@'};
+        spec.special = spec.switch_tokens;
         return spec;
     }
 
@@ -1484,6 +1531,9 @@ class decoder_writer {
     void u32_array(const std::string &k, const std::vector<uint32_t> &values) {
         gguf_set_arr_data(f.g, k.c_str(), GGUF_TYPE_UINT32, values.data(), values.size());
     }
+    void i32_array(const std::string &k, const std::vector<int32_t> &values) {
+        gguf_set_arr_data(f.g, k.c_str(), GGUF_TYPE_INT32, values.data(), values.size());
+    }
     // M-RoPE: half the head in four sections, as the real 24/20/20/0 of a head of 128
     void rope_sections() {
         const int32_t sections[4] = {spec.head_dim / 4, spec.head_dim / 8, spec.head_dim / 8, 0};
@@ -1861,6 +1911,78 @@ class llama4_writer : public decoder_writer {
     void moe(const std::string &p) override {
         decoder_writer::moe(p);
         shared_expert(p);
+    }
+};
+
+// Granite: the four scales, and a shared expert next to the routed ones.
+class granite_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    void arch_keys() override {
+        for (const auto &[name, value] :
+             std::initializer_list<std::pair<const char *, float>>{{"logit_scale", spec.logit_scale},
+                                                                   {"residual_scale", spec.residual_scale},
+                                                                   {"embedding_scale", spec.embedding_scale},
+                                                                   {"attention.scale", spec.attention_scale}}) {
+            if (value != 0.0f) {
+                f.f32(f.key(name), value);
+            }
+        }
+        if (spec.n_expert > 0) {
+            f.u32(f.key("expert_shared_feed_forward_length"), static_cast<uint32_t>(spec.n_ff));
+        }
+    }
+    void moe(const std::string &p) override {
+        decoder_writer::moe(p);
+        shared_expert(p);
+    }
+};
+
+// Granite Switch: the stacked LoRA adapters of every projection, <projection>.lora_a {in, rank, slots} and lora_b
+// {rank, out, slots}, slot 0 all zero.
+class granite_switch_writer : public granite_writer {
+  public:
+    using granite_writer::granite_writer;
+
+  protected:
+    void arch_keys() override {
+        granite_writer::arch_keys();
+        f.u32(f.key("adapters.count"), static_cast<uint32_t>(spec.switch_tokens.size()));
+        f.u32(f.key("adapters.lora_rank"), static_cast<uint32_t>(spec.switch_rank));
+        f.f32(f.key("adapters.router_gain"), 15.0f); // the converter's default
+    }
+    void before_write() override {
+        // the special tokens are the vocabulary's last
+        std::vector<int32_t> activate;
+        for (const std::string &token : spec.switch_tokens) {
+            const auto at = std::find(spec.special.begin(), spec.special.end(), token);
+            activate.push_back(static_cast<int32_t>(n_vocab - std::distance(at, spec.special.end())));
+        }
+        i32_array(f.key("adapters.token_ids_activate"), activate);
+        i32_array(f.key("adapters.token_ids_substitute"), spec.switch_substitutes);
+        const int64_t n = spec.n_embd, ff = spec.n_ff;
+        const int64_t q = spec.n_head * spec.head_dim, kv = spec.n_head_kv * spec.head_dim;
+        for (int il = 0; il < spec.n_layer; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            adapters(p + "attn_q", n, q);
+            adapters(p + "attn_k", n, kv);
+            adapters(p + "attn_v", n, kv);
+            adapters(p + "attn_output", q, n);
+            adapters(p + "ffn_gate", n, ff);
+            adapters(p + "ffn_up", n, ff);
+            adapters(p + "ffn_down", ff, n);
+        }
+    }
+
+  private:
+    void adapters(const std::string &projection, int64_t in, int64_t out) {
+        const int64_t slots = static_cast<int64_t>(spec.switch_tokens.size()) + 1;
+        for (ggml_tensor *t : {random(projection + ".lora_a", {in, spec.switch_rank, slots}, 0.3f),
+                               random(projection + ".lora_b", {spec.switch_rank, out, slots}, 0.3f)}) {
+            std::fill_n(f32_data(t), t->ne[0] * t->ne[1], 0.0f);
+        }
     }
 };
 
@@ -2787,6 +2909,9 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"minicpm5_moe", &make_writer<minicpm5_moe_writer>},
         {"apertus", &make_writer<apertus_writer>},
         {"llama4", &make_writer<llama4_writer>},
+        {"granite", &make_writer<granite_writer>},
+        {"granitemoe", &make_writer<granite_writer>},
+        {"graniteswitch", &make_writer<granite_switch_writer>},
         {"qwen", &make_writer<qwen1_writer>},
         {"gptneox", &make_writer<gptneox_writer>},
         {"olmo2", &make_writer<olmo2_writer>},
