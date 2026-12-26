@@ -593,6 +593,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   fixture), the Compose BOM 2026.12.00 and activity-compose 1.13.1 (`android-llmservice`), OpenCL-Headers and
   OpenCL-ICD-Loader v2026.12.21 (the OpenCL modules' build), jsign 7.7 (the Windows signing step) and
   clang-format 23.1.8** (no source reformatted).
+- **maven-enforcer-plugin 3.8.0 (from 3.7.0)**, in step with the sibling repositories. It needs Maven 3.9.0, which the
+  build requires already.
 - **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
   maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
   with the sibling repositories;
