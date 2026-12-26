@@ -9588,7 +9588,7 @@ std::string with_attention_outputs_zeroed(const std::string &src, const std::str
                                           const std::set<int> &layers) {
     return with_tensors_rewritten(src, prefix, [&](const std::string &name, ggml_tensor *t) {
         for (const int il : layers) {
-            if (name == "blk." + std::to_string(il) + ".attn_output.weight") {
+            if (name == jllama_test::block(il) + "attn_output.weight") {
                 std::memset(t->data, 0, ggml_nbytes(t));
             }
         }
@@ -9728,7 +9728,7 @@ TEST(CApiGemma4, EachLayerReadsItsOwnSliceOfThePerLayerEmbeddings) {
         const std::string copy =
             with_tensors_rewritten(path, "jllama-c-api-gemma4-ple-slice", [&](const std::string &name, ggml_tensor *t) {
                 if (name_ends_with(name, ".post_norm.weight") &&
-                    name != "blk." + std::to_string(live) + ".post_norm.weight") {
+                    name != jllama_test::block(live) + "post_norm.weight") {
                     std::memset(t->data, 0, ggml_nbytes(t));
                 }
                 if (changed < 0 || name != tensor) {
@@ -23082,7 +23082,7 @@ TEST(CApiMoe, ALoraWhoseExpertCountDiffersFromTheModelsIsRefused) {
     const auto write_lora = [&](int64_t n_expert, const std::string &name) {
         jllama_test::tiny_lora lora("llama", 11, 4.0f);
         for (int il = 0; il < spec.n_layer; ++il) {
-            lora.adapt("blk." + std::to_string(il) + ".ffn_down_exps.weight", {spec.n_ff, 4, n_expert},
+            lora.adapt(jllama_test::block(il) + "ffn_down_exps.weight", {spec.n_ff, 4, n_expert},
                        {4, spec.n_embd, n_expert});
         }
         return lora.write_to(jllama_test::unique_temp_path("jllama-moe-lora-" + name, ".gguf").string());
@@ -23523,7 +23523,7 @@ TEST(CApiImatrix, AMixtureOfExpertsGetsACountPerExpert) {
     ASSERT_EQ(imatrix_of(model, text, imatrix), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto entries = imatrix_entries(imatrix);
     for (int layer = 0; layer < spec.n_layer; ++layer) {
-        const std::string p = "blk." + std::to_string(layer) + ".";
+        const std::string p = jllama_test::block(layer);
         ASSERT_EQ(entries.count(p + "ffn_up_exps.weight.in_sum2"), 1u);
         EXPECT_EQ(entries.at(p + "ffn_up_exps.weight.in_sum2"), int64_t{spec.n_embd} * spec.n_expert);
         EXPECT_EQ(entries.at(p + "ffn_up_exps.weight.counts"), spec.n_expert);
@@ -27008,7 +27008,7 @@ std::string write_tiny_lora_for_paths() {
     jllama_test::tiny_lora lora("llama", 7, 4.0f, 4u * 1024 * 1024);
     for (int il = 0; il < N_LAYER; ++il) {
         for (const char *name : {"attn_k", "attn_v"}) {
-            lora.adapt("blk." + std::to_string(il) + "." + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
+            lora.adapt(jllama_test::block(il) + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
         }
     }
     return lora.write("jllama-c-api-utf8-lora");
@@ -29481,7 +29481,7 @@ TEST(CApiTrainer, ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention) {
     for (int il = 0; il < spec.n_layer; ++il) {
         for (const char *weight : {"attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a_mqa", "attn_kv_a_norm",
                                    "attn_k_b", "attn_v_b", "attn_output", "ffn_down"}) {
-            const std::string name = "blk." + std::to_string(il) + "." + weight + ".weight";
+            const std::string name = jllama_test::block(il) + weight + ".weight";
             ASSERT_EQ(output.count(name), 1u) << name;
             EXPECT_NE(output.at(name), input.at(name)) << name << " was not trained";
         }
@@ -29511,7 +29511,7 @@ TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
     const size_t q_rows = static_cast<size_t>(spec.n_head * spec.head_dim);
     const size_t kv_rows = static_cast<size_t>(spec.n_head_kv * spec.head_dim);
     for (int il = 0; il < spec.n_layer; ++il) {
-        const std::string name = "blk." + std::to_string(il) + ".attn_qkv.weight";
+        const std::string name = jllama_test::block(il) + "attn_qkv.weight";
         ASSERT_EQ(output.count(name), 1u) << name;
         const auto &before = input.at(name);
         const auto &after = output.at(name);

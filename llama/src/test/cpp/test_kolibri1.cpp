@@ -329,7 +329,7 @@ std::string write_gguf(const Weights &w, const Dialect &d) {
     }
     for (int il = 0; il < N_LAYER; ++il) {
         const Layer &l = w.layers[il];
-        const std::string p = "blk." + std::to_string(il) + ".";
+        const std::string p = jllama_test::block(il);
         f.fixed(p + "attn_norm.weight", {N_EMBD}, l.attn_norm);
         f.fixed(p + "post_attention_norm.weight", {N_EMBD}, l.attn_post_norm);
         f.fixed(p + "attn_q.weight", {N_EMBD, N_HEAD * HEAD_DIM}, l.wq);

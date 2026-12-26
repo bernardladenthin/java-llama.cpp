@@ -792,6 +792,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **Tests:** the model generator (`tiny_llama_gguf.hpp`) makes every tensor and array key in one place and names its
+  shared values (weight spread, norm epsilon, token types, BOS/EOS); each of 731 generated files is byte for byte the
+  one before.
 - **llama.cpp b13722** (from b13721, one upstream commit): a Granite or Granite Switch model whose residual or embedding
   scale is 1 no longer computes that multiplication (#35790); the answers are the same. The patch series applies
   unchanged. The C++ tests generate Granite, its mixture of experts and Granite Switch now.
