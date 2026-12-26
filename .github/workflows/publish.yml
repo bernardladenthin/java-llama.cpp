@@ -3413,6 +3413,11 @@ jobs:
 
   package:
     name: Package JARs
+    # Every jar but the macOS one, which `package-macos` below adds: no job on a macOS runner may be
+    # in here (check-natives.py). GitHub hands out few of those runners; on 2026-12-26 it handed out
+    # none for a day, and with the three macOS builds cancelled this job and every smoke run behind it
+    # was skipped in a run whose other 55 jobs were green. macOS holds back the publication instead:
+    # the publish jobs wait for the three macOS test jobs and for smoke-natives-macos.
     needs:
       - crosscompile-linux-x86_64-cuda
       - crosscompile-linux-aarch64
@@ -3441,11 +3446,7 @@ jobs:
       - test-cpp-linux-s390x
       - test-cpp-windows-x86_64
       - test-cpp-windows-arm64
-      - build-macos-arm64-metal-15
       - test-java-linux-x86_64
-      - test-java-macos-arm64-metal
-      - test-java-macos-arm64-no-metal
-      - test-java-macos-arm64-metal-15
       - test-java-windows-x86_64
       - test-java-windows-x86_64-msvc
       # sign-windows-natives runs on every run (a no-op without the `sign_windows` switch), so the
@@ -3481,7 +3482,8 @@ jobs:
         run: |
           bash .github/merge-native-artifacts.sh \
             "${{ github.workspace }}/native-artifacts" \
-            "${{ github.workspace }}/llama/src/main/natives/net/ladenthin/llama/"
+            "${{ github.workspace }}/llama/src/main/natives/net/ladenthin/llama/" \
+            without-macos
       # Runtime dependencies of every shipped native library, read from the file itself (ELF
       # DT_NEEDED, PE imports incl. Windows arm64, Mach-O load commands). The CPU builds must
       # match an exact per-<OS>/<ARCH>/<backend> allowlist -- a new dependency is a load failure
@@ -3505,7 +3507,11 @@ jobs:
         # jar carries no natives). No fat jar: the project ships the natives jars on Maven Central
         # and nothing else -- a GPU backend is added by classifier (CLAUDE.md "Modular natives");
         # examples/server/pom.xml builds a local fat jar for whoever wants one.
-        run: mvn --batch-mode --no-transfer-progress -P release,natives -Dmaven.test.skip=true -Dgpg.skip=true package
+        # The profile has an execution for the macOS row too, whose directory is not in this tree: what
+        # it writes is a jar of license texts, removed here.
+        run: |
+          mvn --batch-mode --no-transfer-progress -P release,natives -Dmaven.test.skip=true -Dgpg.skip=true package
+          rm -v llama/target/llama-*-metal-macos-aarch64.jar
       # Class-file floor, checked on every jar this job just built (the classes jar and the
       # natives jars). Production code targets Java 8, so anything a
       # consumer's JVM can load must be major 52 or lower: a single Java 11 class kills
@@ -3540,7 +3546,6 @@ jobs:
           subject-path: |
             llama/src/main/natives/net/ladenthin/llama/**/*.so
             llama/src/main/natives/net/ladenthin/llama/**/*.dll
-            llama/src/main/natives/net/ladenthin/llama/**/*.dylib
             llama/target/*.jar
       - name: Upload JARs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -3560,7 +3565,7 @@ jobs:
         run: |
           mvn -B -q --no-transfer-progress -f llama/pom.xml dependency:copy-dependencies \
             -DincludeScope=runtime -DoutputDirectory="${{ github.workspace }}/runtime-deps"
-          bash .github/package-smoke-sets.sh llama/target runtime-deps smoke-sets
+          bash .github/package-smoke-sets.sh llama/target runtime-deps smoke-sets without-macos
       - name: Upload smoke set linux-x86-64
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
@@ -3597,15 +3602,6 @@ jobs:
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
-      - name: Upload smoke set macos-aarch64
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
-        with:
-          name: llama-smoke-macos-aarch64
-          path: smoke-sets/macos-aarch64/
-          compression-level: 0
-          retention-days: 7
-          if-no-files-found: error
       # The library jars that promise a glibc floor (check-natives.py floor-set), with the classes
       # jar and its dependencies, for smoke-glibc-floor below.
       - name: Upload the glibc-floor set
@@ -3614,6 +3610,80 @@ jobs:
         with:
           name: llama-glibc-floor
           path: smoke-sets/glibc-floor/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  # The macOS jar, built on Linux from the dylib the macOS job uploaded, next to the jars `package`
+  # built: a job of its own, so that a missing macOS runner holds back this jar, its smoke run and the
+  # publication, and nothing else. With it the set is complete, so the load of all natives jars at once
+  # runs here once more, over every row of natives.csv.
+  package-macos:
+    name: Package the macOS JAR
+    needs: [package, build-macos-arm64-metal-15]
+    runs-on: ubuntu-latest
+    # as `package`: the build-provenance attestation
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
+        with:
+          name: natives-metal-macos-aarch64
+          path: native-artifacts/natives-metal-macos-aarch64/
+      - name: Merge the macOS library into the natives tree (checked)
+        run: |
+          bash .github/merge-native-artifacts.sh \
+            native-artifacts llama/src/main/natives/net/ladenthin/llama/ macos
+      - name: Verify native runtime dependencies
+        run: python3 .github/verify-native-deps.py llama/src/main/natives
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version-file: .java-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
+        with:
+          name: llama-jars
+          path: llama/target/
+      - name: Build the macOS natives JAR
+        # the two executions of the `natives` profile this jar takes: the license texts and the jar
+        run: |
+          mvn --batch-mode --no-transfer-progress -f llama/pom.xml -P natives \
+            resources:copy-resources@natives-legal jar:jar@natives-metal-macos-aarch64
+      - name: Load all natives jars together (classpath and module path)
+        run: |
+          mvn -B -q --no-transfer-progress -f llama/pom.xml dependency:build-classpath \
+            -DincludeScope=runtime -Dmdep.outputFile=runtime-classpath.txt
+          bash .github/smoke-natives-jars.sh llama/target "$(cat llama/runtime-classpath.txt)"
+      - name: Attest build provenance of the dylib and its jar
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            llama/src/main/natives/net/ladenthin/llama/Mac/**/*.dylib
+            llama/target/llama-*-metal-macos-aarch64.jar
+      - name: Upload the macOS JAR
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
+        with:
+          name: llama-jar-macos
+          path: llama/target/llama-*-metal-macos-aarch64.jar
+          if-no-files-found: error
+      - name: Assemble the macOS smoke set
+        run: |
+          mvn -B -q --no-transfer-progress -f llama/pom.xml dependency:copy-dependencies \
+            -DincludeScope=runtime -DoutputDirectory="${{ github.workspace }}/runtime-deps"
+          bash .github/package-smoke-sets.sh llama/target runtime-deps smoke-sets macos
+      - name: Upload smoke set macos-aarch64
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
+        with:
+          name: llama-smoke-macos-aarch64
+          path: smoke-sets/macos-aarch64/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -3855,7 +3925,7 @@ jobs:
 
   smoke-natives-macos:
     name: Smoke test natives jars (macOS)
-    needs: [package]
+    needs: [package-macos]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -3971,6 +4041,9 @@ jobs:
       - test-java-llama-atmosphere-agent-integration
       - smoke-natives
       - smoke-natives-macos
+      - test-java-macos-arm64-metal
+      - test-java-macos-arm64-no-metal
+      - test-java-macos-arm64-metal-15
       - smoke-agent-linux
       - smoke-glibc-floor
       - vmlens
@@ -4118,6 +4191,9 @@ jobs:
       - test-java-llama-atmosphere-agent-integration
       - smoke-natives
       - smoke-natives-macos
+      - test-java-macos-arm64-metal
+      - test-java-macos-arm64-no-metal
+      - test-java-macos-arm64-metal-15
       - smoke-agent-linux
       - smoke-glibc-floor
       - vmlens

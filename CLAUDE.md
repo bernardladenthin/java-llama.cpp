@@ -97,7 +97,7 @@ it or is checked against it:
 | `llama/CMakeLists.txt` | names the backend directory (`JLLAMA_BACKEND`: GGML flag → name; `metal` = Apple + `GGML_METAL`), writes to `src/main/natives/net/ladenthin/llama/<OS>/<ARCH>/<backend>/`, and -- through `cmake/jllama-build-info.cmake` -- writes `jllama-build.txt` and `jllama-sbom.json` there (plus `jllama-files.txt` on the modular platforms and in a module-only build); the build file's `classifier=` is derived from the directory and must equal the row's |
 | `llama/pom.xml` `natives` profile | one `maven-jar-plugin` execution per row, **generated**: `python3 .github/check-natives.py pom` prints them; each also includes `META-INF/third-party/natives/**`, the license texts of `llama/legal/natives/` that the `natives-legal` execution copies next to the natives tree (`NOTICE.md` there is the index; the WebUI's npm texts come from `.github/webui-licenses.py`, which `build-webui` checks against the pinned `package-lock.json`) |
 | `llama-platform/pom.xml` | depends on the rows with `platform=yes` |
-| `publish.yml` build jobs | each uploads its tree as artifact `natives-<classifier>`; `package` waits for every one of them (transitively) |
+| `publish.yml` build jobs | each uploads its tree as artifact `natives-<classifier>`; `package` waits for every one of them (transitively) but the macOS one, which `package-macos` waits for (see "macOS arm64") |
 | `LlamaLoader.LIBRARY_BACKENDS` / `MODULE_BACKENDS` | must name every backend directory of their kind |
 | the smoke sets | **derived**: one `llama-smoke-<os>-<arch>` per desktop platform with a library jar (no Android, no s390x: no runner) — `check-natives.py smoke-targets` prints them, `smoke-set <t>` the classifiers of one; `package` assembles each with `package-smoke-sets.sh` (the classes jar, its runtime dependencies, the platform's library jar and every GPU module jar of the platform) and uploads it; every target must be downloaded by a smoke job (`smoke-natives` rows, `smoke-natives-macos`), which `check-natives.py` demands |
 | `examples/jbang/Chat.java`, `examples/server/pom.xml` | the JBang `//DEPS` lines name the classes jar and every `platform=yes` jar; the server example's `<llama.version>` and profiles follow the list — both held to the README's install version |
@@ -106,7 +106,7 @@ it or is checked against it:
 | `.github/package-smoke-sets.sh` | reads the list through `check-natives.py smoke-targets` / `smoke-set`: fails when a natives jar of a set was not built; also writes the glibc-floor set (`floor-set`) |
 | the glibc-floor set | **derived**: the library rows whose directory promises a glibc floor (`nativedeps.GLIBC_CEILING`: the three Linux CPU jars) — `check-natives.py floor-set` prints them; `package` uploads them with the classes jar and its dependencies as `llama-glibc-floor`, and `smoke-glibc-floor` loads each on RHEL 8.10 (glibc 2.28, GCC 8's libstdc++) on its own architecture, s390x under qemu (`smoke-glibc-floor.sh`, `NativeLoadSmoke.java` in the UBI 8 OpenJDK 21 runtime image); `check-natives.py` holds the job's matrix rows to the set |
 | `.github/verify-native-deps.py` | every library of a directory: exact dependency allowlist per library directory (`cpu`/`metal`) plus the files next to it; **the export set of every `jllama` library** (`JNI_OnLoad`, `JNI_OnUnload`, `Java_*`, `jllama_*` and nothing else -- `cmake/jllama-exports.map` on ELF and `cmake/jllama-exports-macos.txt` on macOS keep the statically linked llama/ggml/mtmd/BoringSSL symbols local, Windows exports only `dllexport`; before the lists the Linux library exported 14,220 symbols, 47 of them JNI), and for the Android OpenCL module (bionic + `libOpenCL.so` + `libggml-base.so`); denylist for the other GPU modules, each of which must import `ggml-base` and, as ELF, reach it only through run path `$ORIGIN` (an Android library carries no run path -- bionic's search path is the app's native-library directory -- and only a build-tree one fails there); the manylinux_2_28 builds (both Linux CPU jars, CUDA) held to `GLIBC_2.28`; every Android library 16 KB page-aligned (Google Play); every typeinfo name (`_ZTS*`) of the s390x libraries at an even address (see "Linux s390x"). Runs in `package` and on the staged AAR libraries |
-| `.github/smoke-natives-jars.sh` (`package` job) | loads the real jars: classes + all 23 natives jars at once, on the classpath **and** the module path; it passes `net.ladenthin.llama.backend` naming **every** module of the runner's platform, opt-in ones included, and the loader line must then name each -- so a module jar the loader skipped fails here, and this is also the only place in CI that loads an opt-in module at all |
+| `.github/smoke-natives-jars.sh` (`package`, without the macOS jar, and `package-macos`, with all 23) | loads the real jars: classes + the natives jars at once, on the classpath **and** the module path; it passes `net.ladenthin.llama.backend` naming **every** module of the runner's platform, opt-in ones included, and the loader line must then name each -- so a module jar the loader skipped fails here, and this is also the only place in CI that loads an opt-in module at all |
 | `.github/smoke-lib.sh` / `smoke-test-natives.ps1` | the model-backed smoke rows expect every module of the set **except** the opt-in ones (`optin` column), because the loader deliberately leaves those out -- it is the same list, read with one more condition |
 
 **Adding a natives jar:** a row in `natives.csv`, the execution `check-natives.py pom` prints, a build
@@ -1222,10 +1222,25 @@ file on the path, so a post-merge assertion cannot see it — it is only observa
 are still separate. A future job that reopens the hole reds the pipeline instead of shipping a
 corrupt binary.
 
+**macOS holds back the publication, not `package` (since 2026-12-26).** GitHub hands out few macOS
+runners, and on 2026-12-26 (run 51940456625) none for a day: the three macOS builds were cancelled ("job was not
+acquired by Runner of type hosted"), and `package`, which waited for them, was skipped with every smoke run,
+the RHEL 8 load test and the report behind it, while 55 jobs were green. The macOS library cannot come from a
+Linux runner (Metal, Security.framework and the linker's ad-hoc signature need Apple's SDK; the other platforms' clang builds do not change
+that), so its jar has a packaging job of its own: `package` builds every other jar
+(`merge-native-artifacts.sh … without-macos`, `package-smoke-sets.sh … without-macos`), and **`package-macos`**
+(an Ubuntu runner, `needs: [package, build-macos-arm64-metal-15]`) adds `metal-macos-aarch64` to the jars `package` uploaded, with
+the two executions of the `natives` profile that jar takes, loads all 23 at once and uploads the macOS smoke
+set. The publish jobs need the three macOS Java test jobs and `smoke-natives-macos`, and merge every
+artifact again with the full list, so nothing is published without the macOS jar or with a red macOS
+test. `check-natives.py` fails when `package` waits, transitively, for a job on a macOS runner.
+(Tolerating the missing job in `package` with an `if:` was no way: a skip or failure reaches every job
+further down the chain, see "Code signing".)
+
 **The end-to-end gate: `smoke-natives-macos`.** The three macOS Java test jobs each test the dylib
 *their own job* built, so until now nothing exercised the **packaged** artifact on macOS — Linux and
 Windows had smoke jobs downstream of `package`, macOS had none, which is why this bug reached
-three releases with a fully green pipeline. The job (`needs: [package]`, `macos-15`, gates both
+three releases with a fully green pipeline. The job (`needs: [package-macos]`, `macos-15`, gates both
 publish jobs) downloads the `llama-smoke-macos-aarch64` smoke set and runs
 `.github/smoke-native-macos.sh`, which extracts `Mac/aarch64/metal/libjllama.dylib` from the
 **`metal-macos-aarch64` natives jar** of the set and asserts two things: `codesign --verify
@@ -1266,7 +1281,7 @@ jars themselves, on the classpath a consumer gets from Maven. The `package` job 
 -DincludeScope=runtime`), the platform's library jar and every GPU module jar of the platform, the
 jar list taken from `check-natives.py smoke-set <target>` -- and uploads each alone as
 `llama-smoke-<target>` (`linux-x86-64`, `linux-aarch64`, `windows-x86-64`, `windows-aarch64`,
-`macos-aarch64`), small enough for a matrix row to download. `check-natives.py` holds the uploads
+`macos-aarch64`, this one from `package-macos`), small enough for a matrix row to download. `check-natives.py` holds the uploads
 and the rows of `smoke-natives` to the targets `natives.csv` derives, so a new platform cannot ship
 unlaunched.
 

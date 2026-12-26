@@ -32,19 +32,35 @@
 # jllama-build.txt (the llama.cpp tag, CMake writes it): LlamaLoader refuses a GPU module without one;
 # it must also carry the provenance keys and sit next to jllama-sbom.json (see the loop below).
 #
-# Usage: merge-native-artifacts.sh <staging-dir> <dest-dir>
+# Usage: merge-native-artifacts.sh <staging-dir> <dest-dir> [without-macos|macos]
 #   <staging-dir>  output of `actions/download-artifact` with `pattern: "natives-*"` and
 #                  `merge-multiple: false`, i.e. one subdirectory per artifact name.
 #   <dest-dir>     the tree the artifacts are merged into,
 #                  llama/src/main/natives/net/ladenthin/llama/
 #
+#   without-macos  every row but the macOS one, whose artifact is left alone should it be there: the
+#                  `package` job, which waits for no macOS runner
+#   macos          the macOS row alone: the `package-macos` job
+#   (none)         every row: the publish jobs
+#
 # Fail-loud: also aborts when the staging directory holds no artifacts.
 
 set -euo pipefail
 
-STAGING="${1:?usage: merge-native-artifacts.sh <staging-dir> <dest-dir>}"
-DEST="${2:?usage: merge-native-artifacts.sh <staging-dir> <dest-dir>}"
+STAGING="${1:?usage: merge-native-artifacts.sh <staging-dir> <dest-dir> [without-macos|macos]}"
+DEST="${2:?usage: merge-native-artifacts.sh <staging-dir> <dest-dir> [without-macos|macos]}"
 LIST="$(dirname "$0")/natives.csv"
+rows="$(grep -v -e '^#' -e '^classifier,' -e '^$' "$LIST" | tr -d '\r')"
+macos_rows="$(grep '^[^,]*,Mac/' <<< "$rows" || true)"
+left_out=""
+case "${3:-}" in
+  "") ;;
+  without-macos)
+    left_out="$(cut -d, -f1 <<< "$macos_rows")"
+    rows="$(grep -v '^[^,]*,Mac/' <<< "$rows")" ;;
+  macos) rows="$macos_rows" ;;
+  *) echo "::error::unknown selection '$3' -- without-macos or macos" >&2; exit 1 ;;
+esac
 
 if [ ! -d "$STAGING" ]; then
   echo "::error::staging directory '$STAGING' does not exist — the globbed download did not run." >&2
@@ -53,7 +69,14 @@ fi
 
 # One subdirectory per downloaded artifact. Depth 1 only: everything below is artifact content.
 artifacts=()
-while IFS= read -r d; do artifacts+=("$(basename "$d")"); done < <(find "$STAGING" -mindepth 1 -maxdepth 1 -type d | sort)
+while IFS= read -r d; do
+  a="$(basename "$d")"
+  if grep -qxF "${a#natives-}" <<< "$left_out"; then
+    echo "left to package-macos: $a"
+    continue
+  fi
+  artifacts+=("$a")
+done < <(find "$STAGING" -mindepth 1 -maxdepth 1 -type d | sort)
 
 if [ "${#artifacts[@]}" -eq 0 ]; then
   echo "::error::no 'natives-*' artifacts found in '$STAGING' — there would be no natives jars." >&2
@@ -127,9 +150,9 @@ while IFS=, read -r classifier dir lib _platform kind _optin; do
     fi
   fi
   echo "  - $a -> $dir/ ($kind)"
-done < <(grep -v -e '^#' -e '^classifier,' -e '^$' "$LIST" | tr -d '\r')
+done <<< "$rows"
 if [ "$listed" -ne "${#artifacts[@]}" ]; then
-  echo "::error::$STAGING holds ${#artifacts[@]} natives-* artifacts but $LIST lists $listed: $(printf '%s ' "${artifacts[@]}")" >&2
+  echo "::error::$STAGING holds ${#artifacts[@]} natives-* artifacts but $LIST lists $listed${3:+ ($3)}: $(printf '%s ' "${artifacts[@]}")" >&2
   exit 1
 fi
 
