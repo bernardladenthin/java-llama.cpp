@@ -801,6 +801,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **Tests:** the model generator (`tiny_llama_gguf.hpp`) makes every tensor and array key in one place and names its
   shared values (weight spread, norm epsilon, token types, BOS/EOS); each of 731 generated files is byte for byte the
   one before.
+- **llama.cpp b13725** (from b13723, two upstream commits): `setMoeCacheFit` tries eight sizes instead of four,
+  in growing steps, before it gives the MoE cache up (#35961), and SYCL's XMX flash attention also decodes over an F16 KV cache at
+  head size 128 on Xe2 (#35447). The patch series applies unchanged.
 - **llama.cpp b13723** (from b13722, one upstream commit): the Vulkan backend computes the gated delta net of Qwen3-Next,
   Qwen3.5 and Kimi Linear with one reduction per token instead of two (#35618; upstream measured 9 to 41 percent less
   time for a prompt's gated delta net on two NVIDIA GPUs). Not measured here (TODO.md). The patch series applies unchanged.
