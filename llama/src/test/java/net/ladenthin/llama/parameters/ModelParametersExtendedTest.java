@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.Map;
 import net.ladenthin.llama.ClaudeGenerated;
 import net.ladenthin.llama.args.*;
+import net.ladenthin.llama.args.ActType;
 import net.ladenthin.llama.args.CacheType;
 import net.ladenthin.llama.args.FlashAttn;
 import net.ladenthin.llama.args.GpuSplitMode;
@@ -400,6 +401,14 @@ public class ModelParametersExtendedTest {
         for (CacheType ct : CacheType.values()) {
             ModelParameters p = new ModelParameters().setCacheTypeV(ct);
             assertThat(p.parameters.get("--cache-type-v"), is(ct.name().toLowerCase()));
+        }
+    }
+
+    @Test
+    public void testSetActTypeAllValues() {
+        for (ActType type : ActType.values()) {
+            ModelParameters p = new ModelParameters().setActType(type);
+            assertThat(p.parameters.get("--act-type"), is(type.getArgValue()));
         }
     }
 

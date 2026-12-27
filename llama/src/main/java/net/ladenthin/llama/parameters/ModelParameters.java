@@ -981,6 +981,27 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Set the data type of the activations ({@code --act-type}, llama.cpp b13733; default:
+     * {@link ActType#F32}).
+     *
+     * <p>{@link ActType#BF16} is a request: llama.cpp uses it only where it can and keeps
+     * {@link ActType#F32} otherwise. The load log warns when it is not used, with the reason
+     * ({@code act_type = bf16 is not used, ...}); that it is used ({@code act_type = bf16}) shows from
+     * {@link #setLogVerbosity(int)} 4 on. It needs a model of the Llama,
+     * Qwen3.5 or Qwen4 Exp architecture with quantized, BF16 or FP8 weights, every layer and the
+     * output on a GPU that supports it ({@link #setGpuLayers(int)}), and the KV cache there too; it
+     * is not used with {@link GpuSplitMode#TENSOR}, with the MoE cache or while a LoRA adapter is
+     * applied. The answers differ from those of {@link ActType#F32} by the rounding of the shorter
+     * type.</p>
+     *
+     * @param type the activation data type
+     * @return this builder
+     */
+    public ModelParameters setActType(ActType type) {
+        return putEnum(ModelOption.ACT_TYPE, type);
+    }
+
+    /**
      * Set the number of parallel sequences to decode (default: 1).
      *
      * <p>With several slots, a unified KV cache ({@link #setKvUnified(boolean)}) and flash attention

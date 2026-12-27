@@ -41,7 +41,7 @@ index 9461676..91a3983 100644
 -    llama_sampler * chain = llama_sampler_chain_init(lparams);
  
      std::vector<llama_sampler *> samplers;
- 
+     llama_sampler * smpl_top_k = nullptr;
 @@ -327,10 +326,14 @@ struct common_sampler * common_sampler_init(
                  llama_sampler_accept(grmr, token);
                  LOG_DBG("%s: grammar accepted prefill token (%d)\n", __func__, token);

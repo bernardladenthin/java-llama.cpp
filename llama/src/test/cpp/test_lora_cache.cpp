@@ -47,24 +47,15 @@ namespace {
 using nlohmann::json;
 using namespace jllama_test;
 
-constexpr int LORA_RANK = 4;
-
-// A LoRA adapter for write_tiny_llama_gguf()'s model. lora_a is {in, rank}, lora_b {rank, out} in
-// ggml order (llama-adapter.cpp validates exactly that); alpha = rank keeps the scale at 1. Another
-// name and seed give a second adapter of other weights; the defaults write the one every test used
-// before there were two. The architecture has to be the model's (llama-adapter.cpp refuses another);
-// the generator's sliding-window model (cohere2) has the same tensors of the same shapes.
+// A LoRA adapter for write_tiny_llama_gguf()'s model (tiny_lora::adapt_every_block). Another name and seed give a
+// second adapter of other weights; the defaults write the one every test used before there were two. The architecture
+// has to be the model's (llama-adapter.cpp refuses another); the generator's sliding-window model (cohere2) has the
+// same tensors of the same shapes.
 std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned seed = 7,
                                  const std::string &arch = "llama") {
     static const unsigned run_id = std::random_device{}();
-    tiny_lora lora(arch, seed, static_cast<float>(LORA_RANK), 4u * 1024 * 1024);
-    for (int il = 0; il < N_LAYER; ++il) {
-        const std::string p = jllama_test::block(il);
-        for (const char *name : {"attn_k", "attn_v"}) {
-            lora.adapt(p + name + ".weight", {N_EMBD, LORA_RANK}, {LORA_RANK, N_HEAD_KV * HEAD_DIM});
-        }
-        lora.adapt(p + "ffn_down.weight", {N_FF, LORA_RANK}, {LORA_RANK, N_EMBD});
-    }
+    tiny_lora lora(arch, seed, tiny_lora::RANK);
+    lora.adapt_every_block();
     // the same path for the same name: a slot file names its adapters by path
     return lora.write_to(
         (test_temp_directory() / ("jllama-lora-cache-" + name + "-" + std::to_string(run_id) + ".gguf")).string());

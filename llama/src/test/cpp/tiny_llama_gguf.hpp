@@ -339,11 +339,6 @@ struct tiny_model_spec {
         spec.arch = arch;
         return spec;
     }
-    // a mixture of n experts, `used` of which answer each token
-    void experts(int n, int used) {
-        n_expert = n;
-        n_expert_used = used;
-    }
     // an attention window of `window` positions in the layers pattern marks with 1
     void sliding(int window, std::vector<uint32_t> pattern) {
         n_swa = window;
@@ -351,6 +346,20 @@ struct tiny_model_spec {
     }
 
   public:
+    // a mixture of n experts, `used` of which answer each token
+    void experts(int n, int used) {
+        n_expert = n;
+        n_expert_used = used;
+    }
+
+    // The plain decoder, and the same as a mixture of four experts, two of which answer each token.
+    static tiny_model_spec llama(const std::string &prefix) { return of("llama", prefix); }
+    static tiny_model_spec llama_moe(const std::string &prefix) {
+        tiny_model_spec spec = llama(prefix);
+        spec.experts(4, 2);
+        return spec;
+    }
+
     // Qwen3-VL's text decoder (arch "qwen3vl"): the llama decoder with a norm on the query and key
     // heads, as hy_v3 has, and interleaved M-RoPE over rope.dimension_sections, where a token of a
     // text-only prompt has the position [p, p, p, 0]. Without the vision tower and without deepstack
@@ -566,6 +575,15 @@ struct tiny_model_spec {
         tiny_model_spec spec = of("qwen35", prefix);
         spec.n_head_kv = 2;
         spec.n_layer_nextn = n_layer_nextn;
+        return spec;
+    }
+
+    // Qwen3.5 as a mixture of experts (arch "qwen35moe"): the layers of qwen35() with the experts of qwen3next(),
+    // their gated shared expert included, in the trunk and in the MTP block.
+    static tiny_model_spec qwen35moe(const std::string &prefix = "jllama-qwen35moe", int n_layer_nextn = 0) {
+        tiny_model_spec spec = qwen35(prefix, n_layer_nextn);
+        spec.arch = "qwen35moe";
+        spec.experts(4, 2);
         return spec;
     }
 
@@ -1226,6 +1244,19 @@ class tiny_lora : public gguf_file {
     void adapt(const std::string &weight, std::initializer_list<int64_t> a, std::initializer_list<int64_t> b) {
         random(weight + ".lora_a", a, 1.0f);
         random(weight + ".lora_b", b, 1.0f);
+    }
+    // Adapts K, V and the feed-forward's output of every block of write_tiny_llama_gguf()'s model with rank RANK.
+    // lora_a is {in, rank}, lora_b {rank, out} in ggml order (llama-adapter.cpp validates exactly that); an alpha of
+    // RANK keeps the scale at 1.
+    static constexpr int RANK = 4;
+    void adapt_every_block() {
+        for (int il = 0; il < N_LAYER; ++il) {
+            const std::string p = block(il);
+            for (const char *name : {"attn_k", "attn_v"}) {
+                adapt(p + name + ".weight", {N_EMBD, RANK}, {RANK, N_HEAD_KV * HEAD_DIM});
+            }
+            adapt(p + "ffn_down.weight", {N_FF, RANK}, {RANK, N_EMBD});
+        }
     }
 };
 
@@ -2692,9 +2723,12 @@ class qwen3next_writer : public decoder_writer {
     static constexpr int KEY = K_HEADS * HEAD_DIM, INNER = V_HEADS * HEAD_DIM;
 
     void arch_keys() override {
+        gated_experts_keys();
+        delta_net_keys();
+    }
+    void gated_experts_keys() {
         expert_ff_length();
         f.u32(f.key("expert_shared_feed_forward_length"), static_cast<uint32_t>(spec.n_ff));
-        delta_net_keys();
     }
     void delta_net_keys() {
         f.u32(f.key("ssm.conv_kernel"), CONV);
@@ -2738,7 +2772,8 @@ class qwen3next_writer : public decoder_writer {
         matrix(p + "ssm_out.weight", {INNER, spec.n_embd});
     }
     virtual void beta_alpha(const std::string &p) { random(p + "ssm_ba.weight", {spec.n_embd, 2 * V_HEADS}); }
-    virtual void feed_forward_of(int, const std::string &p) {
+    virtual void feed_forward_of(int, const std::string &p) { gated_experts(p); }
+    void gated_experts(const std::string &p) {
         router(p, spec.n_expert);
         experts(p);
         ones(p + "ffn_gate_inp_shexp.weight", spec.n_embd);
@@ -2765,8 +2800,22 @@ class qwen35_writer : public qwen3next_writer {
         if (il >= spec.n_layer) {
             nextn(p);
         }
-        gated_ffn(p, spec.n_ff);
+        block_ffn(p);
     }
+    virtual void block_ffn(const std::string &p) { gated_ffn(p, spec.n_ff); }
+};
+
+// Qwen3.5 with experts: its layers and MTP blocks with Qwen3-Next's experts and gated shared expert.
+class qwen35moe_writer : public qwen35_writer {
+  public:
+    using qwen35_writer::qwen35_writer;
+
+  protected:
+    void arch_keys() override {
+        gated_experts_keys();
+        qwen35_writer::arch_keys();
+    }
+    void block_ffn(const std::string &p) override { gated_experts(p); }
 };
 
 // NemoChonk: three residual streams joined by hyper-connections, a gated delta product of three Householder updates
@@ -2934,6 +2983,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"rwkv6", &make_writer<rwkv6_writer>},
         {"qwen3next", &make_writer<qwen3next_writer>},
         {"qwen35", &make_writer<qwen35_writer>},
+        {"qwen35moe", &make_writer<qwen35moe_writer>},
         {"nemochonk", &make_writer<nemochonk_writer>},
     };
     for (const auto &writer : writers) {
@@ -3203,8 +3253,7 @@ inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "j
 inline std::string write_tiny_llama_gguf(const std::string &prefix = "jllama-c-api", bool fim = false,
                                          uint32_t eos = '>', const std::vector<std::string> &special = {},
                                          std::string *shard_path = nullptr) {
-    tiny_model_spec spec;
-    spec.prefix = prefix;
+    tiny_model_spec spec = tiny_model_spec::llama(prefix);
     spec.fim = fim;
     spec.eos = eos;
     spec.special = special;

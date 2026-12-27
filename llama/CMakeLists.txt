@@ -398,8 +398,8 @@ endif()
 # asserts that the fetched commit's count IS the number. Keep it once the tag exists: a tag is a moving
 # reference, the commit is the pin (CI refuses a fetch by name, JLLAMA_REQUIRE_COMMIT);
 # `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13725)
-set(JLLAMA_GIT_COMMIT "3bc92c8914db251f1eab3c01feddd2162ec3a71c")   # the commit the number b13725 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13735)
+set(JLLAMA_GIT_COMMIT "fd36a77cf9f29abaabf0ab43dbd0667110077e15")   # the commit the number b13735 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1606,6 +1606,7 @@ if(BUILD_TESTING)
     set(_jllama_args ${CMAKE_CURRENT_SOURCE_DIR}/src/main/java/net/ladenthin/llama/args)
     jllama_extract_java_enum_values(
         STRING_ENUMS
+            --act-type=${_jllama_args}/ActType.java
             --cache-type-k=${_jllama_args}/CacheType.java
             --cache-type-v=${_jllama_args}/CacheType.java
             --flash-attn=${_jllama_args}/FlashAttn.java

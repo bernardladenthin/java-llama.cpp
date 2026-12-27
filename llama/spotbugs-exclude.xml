@@ -73,7 +73,7 @@ SPDX-License-Identifier: MIT
 
     <!--
         ModelParameters intentionally types each enum-valued fluent setter
-        to its specific enum (CacheType, FlashAttn, LazyMode, MiroStat,
+        to its specific enum (ActType, CacheType, FlashAttn, LazyMode, MiroStat,
         NumaStrategy, ReasoningFormat, RopeScalingType, GpuSplitMode)
         rather than the shared CliArg interface that those enums all
         implement. The narrow type is the API contract:
@@ -92,6 +92,7 @@ SPDX-License-Identifier: MIT
         <Class name="net.ladenthin.llama.parameters.ModelParameters"/>
         <Bug pattern="OCP_OVERLY_CONCRETE_PARAMETER"/>
         <Or>
+            <Method name="setActType"/>
             <Method name="setCacheTypeK"/>
             <Method name="setCacheTypeV"/>
             <Method name="setDraftCacheTypeK"/>

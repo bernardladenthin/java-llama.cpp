@@ -20,6 +20,9 @@ package net.ladenthin.llama.args;
  */
 public enum ModelOption {
 
+    /** CLI option {@code --act-type}, the data type of the activations (llama.cpp b13733). */
+    ACT_TYPE("--act-type"),
+
     /** CLI option {@code --alias}. */
     ALIAS("--alias"),
 

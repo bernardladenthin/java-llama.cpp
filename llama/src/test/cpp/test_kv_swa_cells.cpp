@@ -148,8 +148,7 @@ int n_layer_swa_of(const jllama_test::tiny_model_spec &spec, int *n_layer) {
 } // namespace
 
 TEST(LlamaApi, NLayerSwaCountsTheSlidingWindowLayers) {
-    jllama_test::tiny_model_spec plain;
-    plain.prefix = "jllama-n-layer-swa-plain";
+    jllama_test::tiny_model_spec plain = jllama_test::tiny_model_spec::llama("jllama-n-layer-swa-plain");
     int n_layer = 0;
     EXPECT_EQ(n_layer_swa_of(plain, &n_layer), 0);
     EXPECT_EQ(n_layer, plain.n_layer);

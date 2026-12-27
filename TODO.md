@@ -351,6 +351,13 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13723-b13735 bump (2026-12-27)**: not measured on a GPU -- BF16 activations (`ModelParameters.setActType`,
+  #33975; a loopback RPC server holds the answers, not the speed or the memory), CUDA's kernels for matrices with few
+  rows (#36014) and the strided batched GEMM (#35989), Vulkan's integer dot products for IQ2_XXS, IQ2_XS, IQ2_S,
+  IQ3_XXS, IQ3_S and IQ4_NL (#34121), SYCL's DPAS flash attention over an F16 KV cache (#35447, #34832) and its IQ4
+  decode (#35201), and `--moe-cache-fit` with a cache that has to shrink more than four times (#35961). BF16
+  activations of `qwen4exp` are not reached by a test: no generator writes that architecture (see "Qwen4's dense
+  variant" below).
 - **From the b13722-b13723 bump (2026-12-26)**: not measured on a GPU -- Vulkan's `GATED_DELTA_NET` with one subgroup
   reduction per token (#35618). It reorders the sums, so an answer may differ from b13722's by rounding.
 - **From the b13712-b13721 bump (2026-12-26)**: not measured on a GPU -- SYCL's flash attention over K/V row lists
