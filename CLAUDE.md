@@ -1458,6 +1458,14 @@ recognise the bundle (mozilla/sccache#2788). Both scripts also default `SCCACHE_
 server stopped during long builds and the stats table counted only what came after (67 of ~160
 requests in the Windows ROCm job, 2 in the Linux one).
 
+**When the cache itself fails** (since 2026-12-27): sccache answers a failed lookup with a compile, like a miss, and
+writes the reason only into its server's log. In Publish run 52010442694 (and one s390x part of 51940456625) nearly every
+lookup of a job failed after a few hits, `Cache read errors` 175 of 185 requests for Linux ROCm, and the job built
+uncached, while the other jobs of the run read the same cache without an error. The cause is not known. `build.sh` starts
+the server itself, with `SCCACHE_LOG=error` and a log file for that process only, and prints the log's first lines
+(`sccache-srv|`) and a warning annotation when the statistics count read errors, write errors or timeouts. `build.bat` does not: no
+Windows job has shown it.
+
 **Safety / transparency.** It is **inert** until `DEPOT_TOKEN` is configured and on **fork
 PRs** (secrets are hidden there) — those simply compile normally; the `Install sccache` step
 is `continue-on-error`; `use_cache=false` forces a pristine, from-scratch build; and **a `v*` tag
@@ -1468,8 +1476,7 @@ cache -- the cache provider stays out of a release's trust chain. Crucially,
 sccache as the launcher: it compiles a trivial TU *through* sccache, and only sets
 `-DCMAKE_{C,CXX}_COMPILER_LAUNCHER=sccache` if that succeeds. So a sccache that is present but
 **crashes** (the in-container panic that stalled phase 2) also falls back to an uncached, green
-`-O3` build — it logs the Rust panic backtrace (and the detached server's `SCCACHE_ERROR_LOG`,
-when a job sets one) for diagnosis but never reds the build. This closes the gap the original
+`-O3` build — it logs the Rust panic backtrace (and the detached server's log) for diagnosis but never reds the build. This closes the gap the original
 absent-only guard left.
 
 **The fork-PR `.sccache_check` 403 (mac-only symptom) and its two guards.** A fork PR (e.g.

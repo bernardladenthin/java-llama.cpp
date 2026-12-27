@@ -587,6 +587,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   therefore no template of bernardladenthin/actions here any more.
 - **CI: sccache 0.23.0 (from 0.20.0).** 0.22.0 changed the cache version, so the first run after this compiles
   everything once.
+- **CI: a build whose compiler cache fails says why.** `build.sh` starts the sccache server with a log and prints its
+  first messages, with a warning on the run's page, when cache reads or writes failed. In one Publish run three Linux jobs
+  got a read error for nearly every file and built uncached, the ROCm module for three hours instead of eight minutes,
+  without a word about the reason.
 - **CI: the Windows x86-64 jobs run on `windows-2025`.** GitHub deprecated the label `windows-2025-vs2026` on
   2026-12-01 (actions/runner-images#15373); both name the same image today.
 - **Gradle 9.9.4 (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.3 (`android-llmservice` and the AAR consumer
