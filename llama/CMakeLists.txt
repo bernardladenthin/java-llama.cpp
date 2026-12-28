@@ -398,8 +398,8 @@ endif()
 # asserts that the fetched commit's count IS the number. Keep it once the tag exists: a tag is a moving
 # reference, the commit is the pin (CI refuses a fetch by name, JLLAMA_REQUIRE_COMMIT);
 # `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13760)
-set(JLLAMA_GIT_COMMIT "5f73971935fcf0c8a5fbd422d6423b9213c26948")   # the commit the number b13760 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13761)
+set(JLLAMA_GIT_COMMIT "e87e6459b5c1c7cb0e4262b47b70b84c98eb032c")   # the commit the number b13761 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()

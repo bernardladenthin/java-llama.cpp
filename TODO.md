@@ -351,10 +351,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13753-b13760 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
+- **From the b13753-b13761 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
   configured per GPU generation (#36068), CUDA's pipelined matrix kernel for Q4_K, Q5_K and IQ4_XS experts on Blackwell
-  (#34310; it needs a mean of 8 tokens per expert), and the MoE cache's host tier with pinned memory (#33248), whose
-  point, a model larger than the RAM, no test reaches either.
+  (#34310; it needs a mean of 8 tokens per expert), CUDA's few-row kernel for FP8 E4M3 experts (#35548), and the MoE
+  cache's host tier with pinned memory (#33248), whose point, a model larger than the RAM, no test reaches either.
 - **From the b13735-b13753 bump (2026-12-28)**: not measured on a GPU -- CUDA's SiTU and depth-mix fusions of Inkling 2 in
   BF16 (#35361; a loopback RPC server holds the answers, not the speed), the text after a picture without new
   allocations (#36083; a test counts the reservations), and SYCL's chunked gated delta net for long prompts (#35005,
