@@ -10,6 +10,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setActType(ActType)`** (llama.cpp b13733, #33975, `--act-type`, the variable
+  `LLAMA_ARG_ACT_TYPE`): `ActType.BF16` computes the activations in 16-bit brain floats where the model and every device
+  it runs on support it -- Llama, Qwen3.5 and Qwen4 Exp with quantized, BF16 or FP8 weights, whole on the GPU, without a
+  LoRA adapter --, and in F32, the default, otherwise; the load log then names the reason. Tests: `CApiActType`,
+  `ActTypeTest`, `ModelParametersExtendedTest`.
 - **`LlamaModel.embedParts(String, List<TextPart>)`** and `value.TextPart`: the embeddings of several parts of one text,
   each with the whole text as its context ("late chunking"), over the `pool_groups` below. The parts are ranges of the
   text's characters (a part may have several); the byte offsets llama.cpp wants are computed here, and more than 32
@@ -587,6 +592,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   therefore no template of bernardladenthin/actions here any more.
 - **CI: sccache 0.23.0 (from 0.20.0).** 0.22.0 changed the cache version, so the first run after this compiles
   everything once.
+- **CI: a build whose compiler cache fails says why.** `build.sh` starts the sccache server with a log and prints its
+  first messages, with a warning on the run's page, when cache reads or writes failed. In one Publish run three Linux jobs
+  got a read error for nearly every file and built uncached, the ROCm module for three hours instead of eight minutes,
+  without a word about the reason.
 - **CI: the Windows x86-64 jobs run on `windows-2025`.** GitHub deprecated the label `windows-2025-vs2026` on
   2026-12-01 (actions/runner-images#15373); both name the same image today.
 - **Gradle 9.9.4 (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.3 (`android-llmservice` and the AAR consumer
@@ -794,9 +803,23 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **Tests:** the generator writes Qwen3.5 as a mixture of experts (`tiny_model_spec::qwen35moe`), and the plain decoder
+  and its mixture of experts have a factory each, which replaced 84 copies in the tests; the two
+  writers of a LoRA adapter are one.
 - **Tests:** the model generator (`tiny_llama_gguf.hpp`) makes every tensor and array key in one place and names its
   shared values (weight spread, norm epsilon, token types, BOS/EOS); each of 731 generated files is byte for byte the
   one before.
+- **llama.cpp b13735** (from b13725, ten upstream commits). `--act-type bf16` (#33975, see "Added"). A top-k of at most
+  128 at the head of the sampler chain, the default 40 included, takes its candidates straight from the logits instead
+  of sorting the vocabulary (#32458); the same tokens are drawn. The Android OpenCL module opens again with a driver
+  older than OpenCL 3.0 (#35899). In the GPU backends, none of it measured here (TODO.md): CUDA kernels for matrices
+  with few rows (#36014) and one call per batch for a broadcast matmul (#35989); Vulkan's integer dot products for
+  IQ2, IQ3 and IQ4_NL (#34121); SYCL's IQ4 decode without a table (#35201), a copy within one device that can no longer
+  hang (#35865), and K/V staged while the XMX flash attention computes (#34832). `patches/0095` was refreshed, the
+  others apply unchanged.
+- **llama.cpp b13725** (from b13723, two upstream commits): `setMoeCacheFit` tries eight sizes instead of four,
+  in growing steps, before it gives the MoE cache up (#35961), and SYCL's XMX flash attention also decodes over an F16 KV cache at
+  head size 128 on Xe2 (#35447). The patch series applies unchanged.
 - **llama.cpp b13723** (from b13722, one upstream commit): the Vulkan backend computes the gated delta net of Qwen3-Next,
   Qwen3.5 and Kimi Linear with one reduction per token instead of two (#35618; upstream measured 9 to 41 percent less
   time for a prompt's gated delta net on two NVIDIA GPUs). Not measured here (TODO.md). The patch series applies unchanged.

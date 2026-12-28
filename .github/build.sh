@@ -84,13 +84,59 @@ fi
 # A job (or a developer) that sets SCCACHE_IDLE_TIMEOUT keeps its own value.
 export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-0}"
 
+# Why a cache access failed is written to the log of the sccache server and nowhere else, and a lookup that
+# fails compiles the file as a miss does: in Publish run 52010442694 every lookup of three Linux jobs failed
+# after a few hits, the ROCm job built for three hours instead of eight minutes, and nothing said why. So the
+# server is started here, with a log at level error (warn names every miss); print_sccache_errors below shows it when an access failed.
+# The two variables are the server's only: with them in the environment every wrapped compiler would log too.
+# A job that sets SCCACHE_ERROR_LOG keeps its file. A server that does not start is left to the probe.
+sccache_server_log="${SCCACHE_ERROR_LOG:-$(mktemp 2>/dev/null || echo "/tmp/sccache-server.$$.log")}"
+sccache_server_has_log=false
+start_sccache_server() {
+  if SCCACHE_LOG="${SCCACHE_LOG:-error}" SCCACHE_ERROR_LOG="$sccache_server_log" sccache --start-server >/dev/null 2>&1; then
+    sccache_server_has_log=true
+  fi
+}
+
+# The number a line of `sccache --show-stats` ends in, by its label ("Cache hits", not "Cache hits (C/C++)").
+sccache_stat() {
+  printf '%s\n' "$sccache_stats" | awk -v label="$1" 'index($0, label) == 1 && substr($0, length(label) + 1) ~ /^[[:space:]]+[0-9]+$/ {print $NF; exit}'
+}
+
+# The first lines of the server's log, without the backtraces of the release binary, which name no function.
+print_sccache_server_log() {
+  if [ -s "$sccache_server_log" ]; then
+    echo "build.sh:   --- first lines of the sccache server's log ---"
+    grep -vE '^[[:space:]]*([0-9]+: <unknown>|(Stack )?[Bb]acktrace:)?[[:space:]]*$' "$sccache_server_log" | head -n 40 \
+      | sed 's/"set-cookie": "[^"]*"/"set-cookie": "..."/g' | cut -c1-1000 | sed 's/^/build.sh:   sccache-srv| /'
+  fi
+}
+
+# That log and a warning on the run's page, when the cache could not be read or written or did not answer in time.
+print_sccache_errors() {
+  sccache_read_errors="$(sccache_stat 'Cache read errors')"
+  sccache_write_errors="$(sccache_stat 'Cache write errors')"
+  sccache_timeouts="$(sccache_stat 'Cache timeouts')"
+  if [ "$((${sccache_read_errors:-0} + ${sccache_write_errors:-0} + ${sccache_timeouts:-0}))" -eq 0 ]; then
+    return 0
+  fi
+  echo "::warning title=sccache::cache reads failed: ${sccache_read_errors:-0}, writes failed: ${sccache_write_errors:-0}, timeouts: ${sccache_timeouts:-0}"
+  if [ "$sccache_server_has_log" != true ]; then
+    echo "build.sh: the sccache server was not started here, so there is no log that names the reason"
+  elif [ ! -s "$sccache_server_log" ]; then
+    echo "build.sh: the sccache server logged no error (a refused write and a timeout are not logged)"
+  else
+    print_sccache_server_log
+  fi
+}
+
 # Health-check before trusting sccache as the compiler launcher. Because sccache *is* the
 # launcher (cmake runs `sccache <compiler> ...` for every TU), a present-but-crashing sccache
 # fails every compile and reds the whole build — exactly the in-container panic that stalled
 # phase 2 (the static-musl binary panicked while wrapping the cross-compiler, failing ggml.c.o).
 # The probe runs the real compiler through sccache on a trivial TU; only if that succeeds is the
 # launcher enabled. On any failure it logs the captured output (the Rust panic backtrace, plus
-# the detached server's SCCACHE_ERROR_LOG when a job sets one) and the build runs WITHOUT the
+# the detached server's log) and the build runs WITHOUT the
 # cache — a clean, uncached -O3 build that still goes green. This closes the gap the old
 # absent-only guard left: it handled sccache *missing*, not sccache *crashing*.
 sccache_can_wrap_compiler() {
@@ -107,16 +153,14 @@ sccache_can_wrap_compiler() {
   probe_dir="$(mktemp -d 2>/dev/null || echo "/tmp/sccache-probe.$$")"
   mkdir -p "$probe_dir" || return 1
   printf 'int main(void){return 0;}\n' > "$probe_dir/probe.c"
+  start_sccache_server
   probe_out="$(sccache "$probe_cc" -c "$probe_dir/probe.c" -o "$probe_dir/probe.o" 2>&1)"
   probe_rc=$?
   rm -rf "$probe_dir"
   if [ "$probe_rc" -ne 0 ]; then
     echo "build.sh: sccache probe FAILED (rc=${probe_rc}) wrapping '${probe_cc}' — building WITHOUT cache."
     [ -n "$probe_out" ] && printf '%s\n' "$probe_out" | sed 's/^/build.sh:   sccache-probe| /'
-    if [ -n "${SCCACHE_ERROR_LOG:-}" ] && [ -f "${SCCACHE_ERROR_LOG}" ]; then
-      echo "build.sh:   --- detached server log (${SCCACHE_ERROR_LOG}) ---"
-      sed 's/^/build.sh:   sccache-srv| /' "${SCCACHE_ERROR_LOG}" 2>/dev/null || true
-    fi
+    print_sccache_server_log
     return 1
   fi
   echo "build.sh: sccache probe OK (wrapped '${probe_cc}')"
@@ -210,6 +254,7 @@ cmake --build build --config Release -j"${JOBS}" 2>&1 | tee "$build_log"
 build_rc=${PIPESTATUS[0]}
 if [ "$build_rc" -ne 0 ]; then
   if [ -n "$LAUNCH" ] && grep -qiE 'sccache: error|Server startup failed|cache storage failed|Compiler not supported|Compiler killed by signal|fatbinary fatal|Missing "cubin"' "$build_log"; then
+    print_sccache_server_log
     echo "build.sh: build failed via an sccache cache error — retrying WITHOUT cache (clean reconfigure)."
     rm -f "$build_log"
     rm -rf build && mkdir -p build
@@ -237,15 +282,14 @@ rm -f "$build_log"
 if [ -n "$LAUNCH" ] && command -v sccache >/dev/null 2>&1; then
   sccache_stats="$(sccache --show-stats 2>/dev/null || true)"
   printf '%s\n' "$sccache_stats"
+  print_sccache_errors
   # KISS per-job cache summary in the GitHub Actions job summary (like upstream llama.cpp's
-  # ccache-action table). Parse the text stats: the top-level "Compile requests" line is the
-  # total and the top-level "Cache hits" line is the hits (the per-language "Cache hits (C/C++)"
-  # line has "(" after the label, so the digit-anchored regex skips it). Only runs in CI
+  # ccache-action table), from the total of the requests and of the hits. Only runs in CI
   # (GITHUB_STEP_SUMMARY set); local runs are untouched. Best-effort — skips silently if the two
   # numbers can't be parsed or there were no requests.
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$sccache_stats" ]; then
-    sccache_req="$(printf '%s\n' "$sccache_stats" | awk '/^Compile requests[[:space:]]+[0-9]/{print $NF; exit}')"
-    sccache_hits="$(printf '%s\n' "$sccache_stats" | awk '/^Cache hits[[:space:]]+[0-9]/{print $NF; exit}')"
+    sccache_req="$(sccache_stat 'Compile requests')"
+    sccache_hits="$(sccache_stat 'Cache hits')"
     if [ -n "$sccache_req" ] && [ -n "$sccache_hits" ] && [ "$sccache_req" -gt 0 ] 2>/dev/null; then
       sccache_rate="$(awk "BEGIN{printf \"%.1f\", ($sccache_hits/$sccache_req)*100}")"
       {

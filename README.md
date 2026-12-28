@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13723](https://img.shields.io/badge/llama.cpp-%23b13723-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13723)  
+[![llama.cpp b13735](https://img.shields.io/badge/llama.cpp-%23b13735-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13735)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -278,7 +278,7 @@ iGPU, the example being a Core Ultra 7 165U).
 | `vulkan-windows-aarch64` | Vulkan | Windows on ARM (Snapdragon X) with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. Built natively on `windows-11-arm` with `clang-cl`, like upstream's Windows arm64 Vulkan release. |
 | `opencl-windows-x86-64` | OpenCL | Windows x86-64 with an OpenCL 2.0+ GPU | A vendor OpenCL ICD (`OpenCL.dll`). The GGML OpenCL backend is Adreno-tuned; on desktop GPUs CUDA or Vulkan are better supported. |
 | `opencl-windows-aarch64` | OpenCL (Adreno) | Windows on ARM (Snapdragon X) | The Adreno driver's OpenCL ICD (`OpenCL.dll`). Optional: Qualcomm's Adreno binary kernel library (`adreno-opencl-kernels.dll`, faster MoE kernels on X2 GPUs, from the Qualcomm Software Center under Qualcomm's license) on `PATH`, or next to `ggml-opencl.dll` when the natives come from a directory (`net.ladenthin.llama.lib.path`); it is not shipped, and without it the module runs its builtin kernels. |
-| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`) of OpenCL 3.0 (with an older driver the module does not load and the model runs on the CPU); see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
+| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`); see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
 | `rocm-linux-x86-64` | ROCm / HIP | Linux x86-64 with AMD GPU | An AMD ROCm **10** runtime (`libamdhip64.so`, `librocblas.so`, `libhipblas.so`) — built against ROCm 10.0 (TheRock), like upstream llama.cpp; every GPU TheRock builds for Linux, Instinct included (gfx900/gfx906/gfx90c/gfx1153 best effort — built, but not release-ready in ROCm 10). |
 | `rocm-windows-x86-64` | ROCm / HIP | Windows x86-64 with AMD GPU | The AMD ROCm **10** runtime DLLs (`amdhip64_7.dll`, `hipblas.dll` and what they load, `rocblas.dll` among them) on `PATH`. **An installed Adrenalin driver has an `amdhip64_7.dll` of its own in `System32`, which Windows searches before `PATH`**; upstream therefore puts `amdhip64_7.dll`, `rocm_kpack.dll` and `amd_comgr.dll` of ROCm 10 next to its executables, which here is the directory of `java.exe` (llama.cpp issue 26929, not measured with this library); every Radeon target TheRock builds for Windows, gfx900 through RDNA4 (gfx900/gfx906/gfx90c/gfx1153 best effort). |
 | `sycl-linux-x86-64` | SYCL (Intel oneAPI, fp16) | Linux x86-64 with Intel GPU (Arc / iGPU) | The Intel oneAPI 2026 runtime (`setvars.sh`: SYCL, MKL, oneDNN, TBB) and the Level Zero loader (`libze_loader.so.1`, part of Intel's GPU driver stack). fp16 accumulation, as upstream's SYCL release builds. |
@@ -1309,7 +1309,9 @@ buffers of its target since llama.cpp b13338; `LLAMA_SHARE_COMPUTE_BUFFERS=0` in
 context buffers of its own again. A model whose attention layers pick their keys with an indexer (NemoChonk, Kimi K3.1, Qwen4 Exp,
 DeepSeek-V3.2 and the other DSA models) can keep the K/V of those layers in a file mapped to host memory
 (`setKvOffloadDir`, llama.cpp's `--kv-offload-dir`, Linux and macOS only); every other model refuses the option,
-and a file system that runs full ends the process.
+and a file system that runs full ends the process. `setActType(ActType.BF16)` (llama.cpp's `--act-type`) computes
+the activations of a Llama, Qwen3.5 or Qwen4 Exp model in BF16 where the GPU supports it, and in F32 otherwise; the
+load log then names the reason.
 
 `OpenAiCompatServer` exposes the same JSON at `GET /metrics` (behind the API key when one is
 configured), with the slot array alone at `GET /slots`; `NativeServer` serves upstream's routes

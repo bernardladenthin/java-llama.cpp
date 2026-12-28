@@ -33,8 +33,7 @@ using jllama_test::tokens_of;
 constexpr uint32_t N_CTX = 256;
 
 TEST(KvRows, ASequenceWhoseCellsWrapAroundAttendsInTheOrderOfItsPositions) {
-    jllama_test::tiny_model_spec spec;
-    spec.prefix = "jllama-kv-rows-order";
+    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::llama("jllama-kv-rows-order");
     spec.n_ctx_train = static_cast<int>(N_CTX);
     const jllama_test::cpu_model m(jllama_test::write_tiny_llama_gguf(spec));
     ASSERT_FALSE(m.path.empty());

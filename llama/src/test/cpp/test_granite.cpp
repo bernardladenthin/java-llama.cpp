@@ -91,8 +91,7 @@ TEST(Granite, AScaleOfOneAddsNoNodeToTheGraph) {
 
 TEST(Granite, WithoutItsScalesItIsTheLlamaDecoder) {
     // the same weights under both architectures, the optional scales written as 1 and not written at all
-    tiny_model_spec llama;
-    llama.prefix = "jllama-granite-as-llama";
+    tiny_model_spec llama = tiny_model_spec::llama("jllama-granite-as-llama");
     llama.n_head_kv = 2;
     const rows want = logits_of(llama);
     ASSERT_EQ(want.size(), static_cast<size_t>(N_PROMPT));

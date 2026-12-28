@@ -505,6 +505,35 @@ TEST_F(CApi, TheAdaptivePSamplerAnswersWhenTheChainNamesItAndItsDecayIsRangeChec
     }
 }
 
+TEST_F(CApi, ALeadingTopKSamplesAsOneBehindAnotherSampler) {
+    // Since b13735 (#32458) a top-k of at most 128 that is the first sampler to change the candidates takes them
+    // straight from the logits, the others left out before the chain. A logit bias of 0 is a sampler in front of it
+    // that changes nothing but keeps every token a candidate: both ways the same tokens are drawn for a seed, with
+    // the same probabilities. 200 is above the limit, where both take every token.
+    const auto sampled = [&](int top_k, int seed, bool behind_a_bias) {
+        json request = {{"prompt", "Hello there"}, {"n_predict", 12}, {"temperature", 1.2},
+                        {"top_k", top_k},          {"seed", seed},    {"n_probs", 5},
+                        {"cache_prompt", false},   {"min_p", 0.0},    {"post_sampling_probs", true}};
+        if (behind_a_bias) {
+            request["logit_bias"] = json::array({json::array({static_cast<int>('A'), 0.0})});
+        }
+        const json result = completion_of(model_, request.dump());
+        EXPECT_EQ(result.at("generation_settings").at("logit_bias").size(), behind_a_bias ? 1u : 0u) << result.dump();
+        return json{{"content", result.at("content")}, {"probs", result.at("completion_probabilities")}};
+    };
+    for (const int top_k : {1, 2, 20, 128, 200}) {
+        SCOPED_TRACE(top_k);
+        for (const int seed : {1, 2, 3}) {
+            EXPECT_EQ(sampled(top_k, seed, false), sampled(top_k, seed, true)) << "seed " << seed;
+        }
+    }
+    // a grammar whose tokens are not among the top k: the sampler looks at every token again
+    const json held = completion_of(
+        model_,
+        json{{"prompt", "Hello there"}, {"n_predict", 4}, {"top_k", 1}, {"grammar", R"(root ::= "zq")"}}.dump());
+    EXPECT_EQ(held.at("content").get<std::string>().substr(0, 2), "zq") << held.dump(); // the EOS byte may follow
+}
+
 TEST_F(CApi, AnInvalidRequestIsTheCallersFault) {
     Owned response;
     EXPECT_EQ(jllama_chat_completions(model_, "{not json", &response.s), JLLAMA_STATUS_INVALID_REQUEST);
@@ -3121,8 +3150,7 @@ TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
     // the thought with "<think>\n". Upstream's own template, read from the fetched llama.cpp tree.
     const std::string tmpl = upstream_template("Qwen4-35B-A3B.jinja");
     ASSERT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-budget-qwen4";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-budget-qwen4");
     spec.eos = 4;
     spec.n_ctx_train = 512; // the server caps a slot at the training context
     const std::string path = write_tiny_llama_gguf(spec);
@@ -3156,8 +3184,7 @@ TEST(CApiReasoningBudget, TheBudgetEndsAMuseGlimmerThoughtWithEom) {
     // almost nothing: the forced <|eom|> is the budget's. Upstream's own template, read from the fetched tree.
     const std::string tmpl = upstream_template("muse-glimmer.jinja");
     ASSERT_FALSE(tmpl.empty()) << "the Muse Glimmer template is not in the fetched llama.cpp tree";
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-budget-muse";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-budget-muse");
     spec.eos = 4;
     spec.special = {"<|start|>", "<|message|>", "<|eom|>"};
     spec.n_ctx_train = 2048; // the server caps a slot at the training context
@@ -4569,8 +4596,7 @@ const std::string PROMPT_CACHE_OTHER = repeated("Whiskers the cat climbed the ta
 
 // The random model with a training context the long prompt fits: the server caps a slot's context at it.
 std::string write_prompt_cache_model(const std::string &prefix) {
-    tiny_model_spec spec;
-    spec.prefix = prefix;
+    tiny_model_spec spec = tiny_model_spec::llama(prefix);
     spec.n_ctx_train = 2048;
     return write_tiny_llama_gguf(spec);
 }
@@ -4650,8 +4676,7 @@ TEST(CApiPromptCache, AUnifiedCacheRestoresAPromptAfterClearingTheIdleSlots) {
     // the server saves and clears the other idle slots and retries the restore once. Upstream's
     // test_restore_under_cache_pressure, with the random model's byte tokens: two prompts that do not
     // fit the 512 cells together, taken in turns, each reusing what the cache holds of it.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-prompt-cache-unified";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-prompt-cache-unified");
     spec.n_ctx_train = 512;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -4717,8 +4742,7 @@ struct disk_cache_fixture {
     std::string path;
     std::filesystem::path dir;
     explicit disk_cache_fixture(const std::string &name) {
-        tiny_model_spec spec;
-        spec.prefix = name;
+        tiny_model_spec spec = tiny_model_spec::llama(name);
         spec.n_ctx_train = 4096;
         path = write_tiny_llama_gguf(spec);
         dir = jllama_test::unique_temp_path(name + "-dir");
@@ -4972,8 +4996,7 @@ TEST(CApiFimRepo, TheInfillPromptCarriesTheExtraFilesAndTheOrderOfTheFimTokens) 
     // FIM prefix, each after a separator -- the FIM_SEP token and its file name when the model has one,
     // else the "--- snippet ---" line -- and with FIM_REP a "myproject" line first; --spm-infill puts
     // the suffix before the prefix. Every byte is one token in this vocabulary, so the counts are exact.
-    tiny_model_spec plain_spec;
-    plain_spec.prefix = "jllama-c-api-fim-extra";
+    tiny_model_spec plain_spec = tiny_model_spec::llama("jllama-c-api-fim-extra");
     plain_spec.fim = true;
     tiny_model_spec repo_spec = plain_spec;
     repo_spec.prefix = "jllama-c-api-fim-repo";
@@ -5108,8 +5131,7 @@ TEST(CApiDetokenize, APromptWhoseTextExceedsInt32IsRefusedAndTheModelGoesOn) {
     // (with clean_spaces it read and wrote before the caller's buffer). Since b13059 (#33802) the sum is 64-bit
     // and a text larger than INT32_MAX fails the request; the model answers the next one. A vocabulary of such
     // tokens is a crafted GGUF; deepseek-llm's pre-tokenizer keeps clean_spaces off.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-detok-overflow";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-detok-overflow");
     spec.pre_tokenizer = "deepseek-llm";
     spec.n_ctx_train = 512;                                    // the slot holds the 256 tokens
     spec.unmerged_tokens = {std::string((1u << 24) + 1, 'a')}; // id N_VOCAB, a piece of 16 MiB + 1 byte
@@ -5480,12 +5502,8 @@ struct generated_architecture {
 
 std::vector<generated_architecture> generated_architectures() {
     const auto spec = [](tiny_model_spec s) { return [s]() { return write_tiny_llama_gguf(s); }; };
-    tiny_model_spec llama;
-    llama.prefix = "jllama-c-api-every-tensor-llama";
-    tiny_model_spec moe;
-    moe.prefix = "jllama-c-api-every-tensor-moe";
-    moe.n_expert = 4;
-    moe.n_expert_used = 2;
+    tiny_model_spec llama = tiny_model_spec::llama("jllama-c-api-every-tensor-llama");
+    tiny_model_spec moe = tiny_model_spec::llama_moe("jllama-c-api-every-tensor-moe");
     return {
         {"llama", spec(llama)},
         {"llama_moe", spec(moe)},
@@ -5502,6 +5520,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"plamo2", spec(tiny_model_spec::plamo2("jllama-c-api-every-tensor-plamo2"))},
         {"qwen3next", spec(tiny_model_spec::qwen3next("jllama-c-api-every-tensor-qwen3next"))},
         {"qwen35", spec(tiny_model_spec::qwen35("jllama-c-api-every-tensor-qwen35", 1))},
+        {"qwen35moe", spec(tiny_model_spec::qwen35moe("jllama-c-api-every-tensor-qwen35moe", 1))},
         {"zaya1", spec(tiny_model_spec::zaya1("jllama-c-api-every-tensor-zaya1"))},
         {"minicpm5_moe", spec(tiny_model_spec::minicpm5_moe("jllama-c-api-every-tensor-minicpm5"))},
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
@@ -5666,6 +5685,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     const std::map<std::string, std::vector<std::pair<std::string, std::string>>> by_design = {
         {"hy_v3", {{"blk.2.", mtp}}},
         {"qwen35", {{"blk.2.", mtp}}},
+        {"qwen35moe", {{"blk.2.", mtp}}},
         {"nemochonk", {{"blk.3.", mtp}}},
         {"glm_dsa", {{"blk.5.", mtp}}},
         {"rwkv7",
@@ -5749,7 +5769,7 @@ INSTANTIATE_TEST_SUITE_P(
                       sweep_case{"qwen1"}, sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
                       sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"}, sweep_case{"glm_loop"},
                       sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"}, sweep_case{"granite_moe"},
-                      sweep_case{"granite_switch"}),
+                      sweep_case{"granite_switch"}, sweep_case{"qwen35moe"}),
     sweep_case_name);
 
 namespace {
@@ -5773,8 +5793,7 @@ std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<u
 std::vector<generated_projector> generated_projectors() {
     const auto model = [](const std::string &prefix, int n_ctx_train) {
         return [prefix, n_ctx_train]() {
-            tiny_model_spec spec;
-            spec.prefix = prefix;
+            tiny_model_spec spec = tiny_model_spec::llama(prefix);
             spec.n_ctx_train = n_ctx_train;
             return write_tiny_llama_gguf(spec);
         };
@@ -5942,13 +5961,9 @@ TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // only where an architecture's graph passes the scale on, which is decided per call site. The
     // plain decoder (attention, feed-forward, output), the decoder with experts (one scale per expert)
     // and the recurrent model (its in and out projections).
-    tiny_model_spec dense;
-    dense.prefix = "jllama-c-api-scales-dense";
+    tiny_model_spec dense = tiny_model_spec::llama("jllama-c-api-scales-dense");
     expect_weight_scales_applied(dense);
-    tiny_model_spec moe;
-    moe.prefix = "jllama-c-api-scales-moe";
-    moe.n_expert = 4;
-    moe.n_expert_used = 2;
+    tiny_model_spec moe = tiny_model_spec::llama_moe("jllama-c-api-scales-moe");
     expect_weight_scales_applied(moe);
     expect_weight_scales_applied(tiny_model_spec::recurrent("jllama-c-api-scales-mamba"));
 }
@@ -6108,6 +6123,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::glm_dsa("jllama-c-api-scales-glm-dsa"));
     expect_weight_scales_applied(tiny_model_spec::glm_loop(8, "jllama-c-api-scales-glm-loop"));
     expect_weight_scales_applied(tiny_model_spec::granite_moe("jllama-c-api-scales-granite-moe"));
+    expect_weight_scales_applied(tiny_model_spec::qwen35moe("jllama-c-api-scales-qwen35moe"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -6282,8 +6298,7 @@ TEST(CApiStatic, AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoe
     // looks both up as C strings, so "tokenizer.chat_template\0x" shadowed the real key for llama.cpp
     // while other readers saw the original, and two tensor names that differ only after a NUL became
     // one. Before, a key like that was loaded, and a tensor name was cut at the NUL.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-gguf-nul-good";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-gguf-nul-good");
     spec.extra_str = {{"jllama_extra", "x"}};
     const std::string good = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(good.empty());
@@ -6402,8 +6417,7 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
     ASSERT_GT(utf8_string(deep / "jllama-c-api-gguf-split-00001-of-00002.gguf").size(), 260u);
     for (const std::filesystem::path &dir : {base / "plain", deep}) {
         SCOPED_TRACE(utf8_string(dir));
-        tiny_model_spec spec;
-        spec.prefix = "jllama-c-api-gguf-split";
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-gguf-split");
         spec.split_dir = utf8_string(dir);
         const std::string first = write_tiny_llama_gguf(spec);
         ASSERT_FALSE(first.empty());
@@ -7124,8 +7138,7 @@ TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     // attention.layer_norm_epsilon, the key of a LayerNorm, and did not load (the RMS key is required).
     // llama.cpp reads it from there when the RMS key is missing. EXAONE has llama's tensors; the two files
     // differ only in the key, and answer alike.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-exaone-rms-key";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-exaone-rms-key");
     spec.arch = "exaone";
     expect_rms_eps_under_layer_norm_key_answers_alike(spec, "jllama-exaone-layer-norm-key");
 }
@@ -7420,14 +7433,12 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
     const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-slot-foreign");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::string target_path = write_tiny_llama_gguf("jllama-c-api-slot-foreign-target");
-    tiny_model_spec bpe;
-    bpe.prefix = "jllama-c-api-slot-foreign-bpe";
+    tiny_model_spec bpe = tiny_model_spec::llama("jllama-c-api-slot-foreign-bpe");
     bpe.tokenizer = tiny_model_spec::tokenizer_kind::BPE_MERGES;
     const std::string bpe_path = write_tiny_llama_gguf(bpe);
     const std::string wide_path = write_tiny_llama_gguf(tiny_model_spec::wide(64, "jllama-c-api-slot-foreign-wide"));
     // the target's weights with a training context that does not cap the slot at 128 tokens
-    tiny_model_spec long_spec;
-    long_spec.prefix = "jllama-c-api-slot-foreign-long";
+    tiny_model_spec long_spec = tiny_model_spec::llama("jllama-c-api-slot-foreign-long");
     long_spec.n_ctx_train = 1024;
     const std::string long_path = write_tiny_llama_gguf(long_spec);
     ASSERT_FALSE(target_path.empty());
@@ -7453,8 +7464,7 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
     save(bpe_path, {}, "hello world hello world", "bpe.bin");
     save(long_path, {"-c", "512"}, std::string(300, 'a'), "long.bin");
     // the target's shape with every matrix twice as large: another model the file does not tell apart
-    tiny_model_spec other_spec;
-    other_spec.prefix = "jllama-c-api-slot-foreign-other";
+    tiny_model_spec other_spec = tiny_model_spec::llama("jllama-c-api-slot-foreign-other");
     other_spec.weight_scale = 2.0f;
     other_spec.weight_scale_folded = true;
     const std::string other_path = write_tiny_llama_gguf(other_spec);
@@ -7556,8 +7566,7 @@ TEST(CApiAudio, AClipOfThirtySecondsIsOneChunkAndOneSampleMoreIsTwo) {
     // Upstream #30403 (b12309..b12387): the chunk count is the samples over a chunk's hop, rounded up.
     // Before, a clip just short of or exactly 30 s (480000 samples at 16 kHz) got a second chunk of
     // padding alone, 375 embeddings of silence more in the prompt.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-audio-chunks";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-audio-chunks");
     spec.n_ctx_train = 1024;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_audio_mmproj_gguf();
@@ -7883,8 +7892,7 @@ TEST(CApiVisionBatch, ARequestSeesItsOwnImagesWhateverWasEncodedBeforeThem) {
     // of one size together: two pictures in one projector batch or each alone (--mtmd-batch-max-tokens 1), and a
     // prompt whose picture sits where another one of the request before sat, give the probabilities a freshly
     // loaded model gives. Other pictures give others, so the comparison can fail.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-vision-batch";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-vision-batch");
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     const std::array<uint8_t, 3> red = {255, 0, 0};
@@ -7958,8 +7966,7 @@ TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLas
     // instead of padding that chunk to 100 frames and counting 13; and a clip is n / 160 frames
     // (WhisperFeatureExtractor drops the last STFT frame), at least one, where it was one more.
     // Before, 0.25 s was 13 embeddings instead of 4, and 1 s 26 instead of 13.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-qwen3a";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-qwen3a");
     spec.n_ctx_train = 1024;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_qwen3a_mmproj_gguf();
@@ -8134,8 +8141,7 @@ namespace {
 // The embeddings a 30 s tone adds to a raw prompt, for a projector of the given encoder width and
 // stack factor; -1 when the request failed.
 int embeddings_of_a_chunk(int a_embd, int stack) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-audio-stack";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-audio-stack");
     spec.n_ctx_train = 1024;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_audio_mmproj_gguf("jllama-mmproj-audio-stack", a_embd, stack);
@@ -8191,8 +8197,7 @@ TEST(CApiAudio, AClipOfOneSampleIsRefusedAndTheModelGoesOn) {
     // mtmd's helper took a WAV of a single sample and mtmd_tokenize asserted that the audio holds more than one
     // float (GGML_ASSERT(buf.size() > sizeof(float))): a one-sample clip from a request ended the process
     // (patches/0052). Refused as the caller's mistake, on the chat path and the raw prompt object alike.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-audio-one-sample";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-audio-one-sample");
     spec.n_ctx_train = 512;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_audio_mmproj_gguf();
@@ -8235,8 +8240,7 @@ TEST(CApiAudio, AModelWithAnAudioProjectorHearsAClipInAPrompt) {
     // it skips itself everywhere. The generator's Whisper-style projector makes the random model
     // hear: the meta says so, and a clip in upstream's multimodal prompt object becomes embeddings
     // between the text tokens, on the raw, streamed and OpenAI paths.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-audio";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-audio");
     spec.n_ctx_train = 512; // a clip is one 30 s chunk of 375 embeddings
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_audio_mmproj_gguf();
@@ -8346,14 +8350,12 @@ TEST(CApiFp8Cache, AModelWithCacheScalesRunsAnEightBitFloatCache) {
     // answer with the cache on both sides and on one, with flash attention on and off, the same again
     // from a saved and restored slot, and exactly like the model without scales under an F16 cache,
     // which never reads them.
-    tiny_model_spec scaled;
-    scaled.prefix = "jllama-c-api-fp8-scaled";
+    tiny_model_spec scaled = tiny_model_spec::llama("jllama-c-api-fp8-scaled");
     scaled.cache_scales = true;
     scaled.k_cache_scale = 0.5f;
     scaled.v_cache_scale = 0.25f;
     const std::string with_scales = write_tiny_llama_gguf(scaled);
-    tiny_model_spec plain_spec;
-    plain_spec.prefix = "jllama-c-api-fp8-plain";
+    tiny_model_spec plain_spec = tiny_model_spec::llama("jllama-c-api-fp8-plain");
     const std::string plain = write_tiny_llama_gguf(plain_spec);
     ASSERT_FALSE(with_scales.empty());
     ASSERT_FALSE(plain.empty());
@@ -8423,8 +8425,7 @@ TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
     // stay close to the F16 cache (the scale is multiplied back where the cache is read: one applied on
     // the store alone would scale the attention scores or outputs by 1 / scale).
     const auto write = [](const char *prefix, bool scales, float k, float v) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
+        tiny_model_spec spec = tiny_model_spec::llama(prefix);
         spec.cache_scales = scales;
         spec.k_cache_scale = k;
         spec.v_cache_scale = v;
@@ -8503,8 +8504,7 @@ TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
 TEST(CApiFp8Cache, ACacheScaleOfZeroIsRefusedOnlyByTheEightBitFloatCache) {
     // llama.cpp refuses a context whose 8-bit float cache would divide by zero; the same file is a
     // usable model for every other cache type, which does not read the scale.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-fp8-zero";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-fp8-zero");
     spec.cache_scales = true;
     spec.k_cache_scale = 0.0f;
     const std::string path = write_tiny_llama_gguf(spec);
@@ -10775,6 +10775,24 @@ TEST(CApiGranite, TwoSlotsAtOnceAnswerAsEachAlone) {
     expect_two_slots_alike_in_both_caches(tiny_model_spec::granite_switch("jllama-c-api-granite-slots"));
 }
 
+TEST(CApiQwen35, AMixtureOfExpertsAnswersRestoresItsSlotAndDrafts) {
+    // Qwen3.5 as a mixture of experts (arch "qwen35moe", tiny_model_spec::qwen35moe), which no model of the CI set
+    // is: it loads, answers the same over the cached prompt and from a restored slot, in one batch and with -ub 1,
+    // on two slots at once as each alone, and its MTP block, with experts of its own, drafts and leaves the answer.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35moe("jllama-c-api-qwen35moe"));
+    ASSERT_FALSE(path.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_answers_and_restores_its_slot(
+        path, "qwen35moe", "qwen35moe", {},
+        {"qwen35moe.bin", GREEDY_16_REQUEST, {"cache_n"}, {"cache_n", "prompt_n"}, true, true, false, false}));
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    expect_two_slots_alike_in_both_caches(tiny_model_spec::qwen35moe("jllama-c-api-qwen35moe-slots"));
+    expect_rejected_mtp_drafts_leave_the_answer(
+        tiny_model_spec::qwen35moe("jllama-c-api-qwen35moe-mtp", 1),
+        {{"rs_replay             = true", "the target context does not replay its delta net"}});
+}
+
 // GLM-5.2 (arch "glm-dsa", tiny_model_spec::glm_dsa): the latent attention of deepseek2 behind DeepSeek's sparse
 // attention, whose indexer some layers have and the others share, in two KV caches (the latent rows and the
 // indexer's keys), and an MTP block; and GLM-5.4 (arch "glm-loop", b13688 #35707, tiny_model_spec::glm_loop), whose
@@ -11384,8 +11402,7 @@ TEST(CApiLoadErrors, APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefuse
     // a model without a pooling type -- carries <arch>.pooling_type 0xFFFFFFFF; llama/patches/0112 reads that one
     // value as unspecified, as every version before did, and any other value above RANK stays refused.
     const auto write_with = [](const char *prefix, uint32_t pooling) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
+        tiny_model_spec spec = tiny_model_spec::llama(prefix);
         spec.extra_u32 = {{"pooling_type", pooling}};
         return write_tiny_llama_gguf(spec);
     };
@@ -11794,8 +11811,7 @@ TEST(CApiYarn, ALlamaModelReadsTheYarnParametersOfItsFile) {
     // and a prompt past that context: the file's extrapolation factor 0 changes the probabilities, and
     // --yarn-ext-factor 1, the default, gives back those of the file without the key.
     const auto write = [](const char *prefix, bool with_key) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
+        tiny_model_spec spec = tiny_model_spec::llama(prefix);
         spec.n_ctx_train = 256;
         spec.extra_str = {{"rope.scaling.type", "yarn"}};
         spec.extra_f32 = {{"rope.scaling.factor", 4.0f}};
@@ -12118,8 +12134,7 @@ TEST(CApiBatchSize, ADecoderWithoutCausalAttentionEvaluatesItsInputAUbatchAtATim
     // asserted) and fails the request since b12982 (#30523: decode() returns -1, "non-causal attention
     // requires n_ubatch >= n_tokens"; patches/0036). The batch of such a context is its ubatch now, and
     // every caller that splits by llama_n_batch() takes it.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-non-causal";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-non-causal");
     spec.causal = false;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -12589,8 +12604,7 @@ TEST(CApiVisionEmbeddings, AModelWithoutCausalAttentionEmbedsTheImagesOfSeveralI
     // picture, where it held a copy of the rows. Rows of another picture, or from another place in it, change the
     // vector: red and blue differ, and so do two pictures and the same two in the other order. Together, in one
     // request on two slots, the inputs get the vectors they get alone.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-vision-embd-non-causal";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-vision-embd-non-causal");
     spec.causal = false;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-embd-non-causal-mmproj");
@@ -12761,8 +12775,7 @@ TEST(CApiVisionDeferred, AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole) 
     // start). One slot, held by a stream until the request waits, makes the request
     // wait; the release of the stream frees the slot. A projector turns context shift off, so the stream
     // is long by a context of 32768 tokens instead.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-vision-deferred";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-vision-deferred");
     spec.n_ctx_train = 32768;
     const std::string path = write_tiny_llama_gguf(spec);
     const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-deferred-mmproj");
@@ -12978,8 +12991,7 @@ TEST(CApiRequestAliases, RepetitionPenaltyIsAnAliasOfRepeatPenalty) {
 // params = params_base). The engine passed a copy and kept the values from before the load, which every request
 // and the attached server's routes read: the file's top_k never applied, and --ignore-eos at load did nothing.
 TEST(CApiLoadedParams, TheSamplingDefaultsOfTheFileAndTheBiasesOfIgnoreEosReachEveryRequest) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-loaded-params";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-loaded-params");
     spec.general_i32 = {{"general.sampling.top_k", 7}};
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -14209,8 +14221,7 @@ TEST(CApiServer, ARoutersModelListingNamesTheContextAModelRunsWith) {
     // with -c 256 -np 1, is 256, and with -c 1024 -np 2 each slot holds 512 (a slot's share is padded to 256, so
     // -c 256 -np 2 is 256 too). Until b13514 both were 2048.
     const std::filesystem::path dir = fresh_dir("jllama-c-api-models-ctx");
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-router-ctx";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-router-ctx");
     spec.n_ctx_train = 2048;
     const std::string written = write_tiny_llama_gguf(spec);
     std::filesystem::copy_file(written, dir / "ctx-model.gguf");
@@ -14350,8 +14361,7 @@ TEST(CApiVisionTemplateServer, AModelWithoutCausalAttentionEmbedsAnImageAlone) {
     };
     for (const bool causal : {false, true}) {
         SCOPED_TRACE(causal ? "with causal attention" : "without causal attention");
-        tiny_model_spec spec;
-        spec.prefix = "jllama-c-api-vision-embd-alone";
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-vision-embd-alone");
         spec.causal = causal;
         const std::string path = write_tiny_llama_gguf(spec);
         ASSERT_FALSE(path.empty());
@@ -14967,8 +14977,7 @@ TEST(CApiRpc, ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate) {
 // tensor's first part and left the rest as it was, and the client was told the tensor was set. The server checks the
 // hash of what it read now and asks for the data when it differs.
 TEST(CApiRpc, ACachedTensorWhoseFileWasCutIsSentAgain) {
-    jllama_test::tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-rpc-cache-cut";
+    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::llama("jllama-c-api-rpc-cache-cut");
     spec.n_layer = 1;
     spec.n_ff = 90000; // each feed-forward matrix 32 x 90000 F32, 11.5 MB: above ggml-rpc's 10 MB
     const std::string path = write_tiny_llama_gguf(spec);
@@ -17001,8 +17010,7 @@ struct Qwen3AsrPair {
     std::string mmproj;
     std::string tmpl = upstream_template("Qwen3-ASR.jinja");
     Qwen3AsrPair() {
-        tiny_model_spec spec;
-        spec.prefix = "jllama-c-api-qwen3asr";
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-qwen3asr");
         spec.n_ctx_train = 1024;
         path = write_tiny_llama_gguf(spec);
         mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3asr");
@@ -17375,8 +17383,7 @@ TEST(CApiAudio, AStreamedTranscriptionCarriesTheTranscriptAndNotTheReasoning) {
     // tokens for every request (form fields reach the route as strings), make each answer a reasoning
     // part, the forced end tag and the content. The model's end of generation is a byte of its own, so
     // the '>' of the end tag does not end the answer (the byte vocabulary's default EOS is '>').
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-audio-asr";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-audio-asr");
     spec.n_ctx_train = 512;
     spec.eos = 4;
     const std::string path = write_tiny_llama_gguf(spec);
@@ -18012,8 +18019,7 @@ TEST(CApiTinyVoca, ARefusalNamesItsReasonAfterAnotherModelWasLoaded) {
     // its capture: the next synthesis named no reason. The engine sets its logger before every synthesis.
     TinyVocaPair pair("", 3, 1.0f, 0);
     ASSERT_NE(pair.tts, nullptr);
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-tiny-voca-other";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-tiny-voca-other");
     const std::string other = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(other.empty());
     jllama_model *model = load_tiny(other, {"--vocab-only"});
@@ -20819,8 +20825,7 @@ TEST_F(CApiVideo, AVideoLongerThanTheContextIsNotDecodedToItsEnd) {
     // twice the context (130) cannot change the answer, which is the refusal, and are not decoded.
     REQUIRE_FFMPEG_OR_SKIP(ffmpeg_);
     const int n_ctx = 64;
-    jllama_test::tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-video-ffmpeg-cap";
+    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::llama("jllama-c-api-video-ffmpeg-cap");
     spec.n_ctx_train = n_ctx;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -21391,8 +21396,7 @@ TEST_F(CApiVideoDecoder, AVideoLongerThanTheContextIsNotReadToItsEnd) {
     // a slot holds the training context at most (the context itself is padded to 256): twice of it, and
     // two more, are fewer than the video's 255 frames
     const int n_ctx = 64;
-    jllama_test::tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-video-cap";
+    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::llama("jllama-c-api-video-cap");
     spec.n_ctx_train = n_ctx;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -21794,8 +21798,7 @@ struct glimmer_files {
 };
 
 glimmer_files write_glimmer(const std::string &name, bool version15 = true, int kernels = 2) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-glimmer-" + name;
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-glimmer-" + name);
     spec.n_ctx_train = 2048;
     return {write_tiny_llama_gguf(spec),
             write_tiny_muse_glimmer_mmproj_gguf("jllama-mmproj-glimmer-" + name, version15, kernels)};
@@ -22251,8 +22254,7 @@ TEST(CApiPooling, AModelThatDeclaresItsPoolingTypeNeedsNoOption) {
     // Why there is no PoolingType constant for "unspecified": without --pooling the model's own
     // <arch>.pooling_type applies. Two models with the same weights, one declaring mean pooling:
     // it answers without the option exactly what the other answers with --pooling mean.
-    tiny_model_spec declared;
-    declared.prefix = "jllama-pooling-mean";
+    tiny_model_spec declared = tiny_model_spec::llama("jllama-pooling-mean");
     declared.pooling_type = 1; // LLAMA_POOLING_TYPE_MEAN
     const std::string with_type = write_tiny_llama_gguf(declared);
     const std::string plain = write_tiny_llama_gguf("jllama-pooling-plain");
@@ -23011,8 +23013,7 @@ namespace {
 
 tiny_model_spec moe_spec() {
     tiny_model_spec spec = tiny_model_spec::wide(64, "jllama-moe");
-    spec.n_expert = 4;
-    spec.n_expert_used = 2;
+    spec.experts(4, 2);
     return spec;
 }
 
@@ -23916,6 +23917,15 @@ struct loopback_rpc_server {
     loopback_rpc_server() { port = serve_on_a_free_port(server); }
 
     std::string endpoint() const { return "127.0.0.1:" + std::to_string(port); }
+
+    // The load options that put the last `layers` layers ("99": every one) on the server, and `more` after them. In a
+    // process of its own the server's device is RPC0.
+    std::vector<std::string> offload(const std::vector<std::string> &more = {},
+                                     const std::string &layers = "99") const {
+        std::vector<std::string> args = {"--rpc", endpoint(), "--device", "RPC0", "-ngl", layers};
+        args.insert(args.end(), more.begin(), more.end());
+        return args;
+    }
 };
 
 } // namespace
@@ -23932,20 +23942,9 @@ static void a_dspark_draft_without_a_device_reads_its_targets_features_on_the_ta
     ASSERT_FALSE(draft.empty());
     loopback_rpc_server server;
     ASSERT_NE(server.port, 0);
-    const std::vector<std::string> on_the_server = {"--rpc",
-                                                    server.endpoint(),
-                                                    "--device",
-                                                    "RPC0",
-                                                    "-ngl",
-                                                    "99",
-                                                    "--spec-draft-model",
-                                                    draft,
-                                                    "--spec-draft-device",
-                                                    "none",
-                                                    "--spec-type",
-                                                    "draft-dspark",
-                                                    "--spec-draft-sampling",
-                                                    "probabilistic"};
+    const std::vector<std::string> on_the_server =
+        server.offload({"--spec-draft-model", draft, "--spec-draft-device", "none", "--spec-type", "draft-dspark",
+                        "--spec-draft-sampling", "probabilistic"});
     const auto answers = [&](const std::string &features_via) {
         std::vector<std::string> contents;
         std::string log;
@@ -23999,8 +23998,7 @@ static void a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as
     ASSERT_NE(server.port, 0);
     for (const char *layers : {"1", "2", "3", "99"}) { // the last layers go to the server, "99" every one
         SCOPED_TRACE(layers);
-        const json split =
-            answer_of_file(path, {"--rpc", server.endpoint(), "--device", "RPC0", "-ngl", layers}, request);
+        const json split = answer_of_file(path, server.offload({}, layers), request);
         ASSERT_FALSE(split.is_null());
         expect_same_greedy_answer(alone, split);
     }
@@ -24011,6 +24009,131 @@ static void a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as
 // In a process of its own, so that the server's device is RPC0 whatever ran before.
 TEST(CApiGemma4, AModelWithPerLayerEmbeddingsSplitOverTwoDevicesAnswersAsOnOne) {
     in_a_process_of_its_own(&a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as_on_one);
+}
+
+namespace {
+
+// A copy of the generated model `spec` quantized to Q8_0 (llama_ftype 7): BF16 activations need a matmul whose
+// weights are not F32 or F16.
+std::string write_tiny_q8_0_gguf(const tiny_model_spec &spec) {
+    const std::string source = write_tiny_llama_gguf(spec);
+    EXPECT_FALSE(source.empty());
+    const std::string quantized = source + ".q8_0.gguf";
+    EXPECT_EQ(jllama_quantize(source.c_str(), quantized.c_str(), 7, 1, false), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ignored;
+    std::filesystem::remove(source, ignored);
+    return quantized;
+}
+
+// A LoRA adapter for write_tiny_llama_gguf()'s model.
+std::string write_tiny_adapter(const std::string &prefix) {
+    jllama_test::tiny_lora lora("llama", 7, jllama_test::tiny_lora::RANK);
+    lora.adapt_every_block();
+    return lora.write(prefix);
+}
+
+// The greedy answer of a load with --act-type, with its probabilities, and what the load logged.
+struct act_type_run {
+    json answer;
+    std::string log;
+};
+
+act_type_run run_with_act_type(const std::string &path, std::vector<std::string> extra, const char *type) {
+    act_type_run run;
+    extra.insert(extra.end(), {"--act-type", type, "-lv", "4"});
+    jllama_model *model = load_with_log(path, extra, run.log);
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    if (model != nullptr) {
+        run.answer = completion_of(model, probe_request("Hello there, how are you", 8));
+        jllama_model_free(model);
+    }
+    return run;
+}
+
+} // namespace
+
+// --act-type bf16 (b13733, #33975) computes the activations in BF16 where the model and every device it runs on
+// support it. A loopback RPC server (serving the CPU, whose kernels take BF16) is a device that is no CPU, so the
+// graph is the one a GPU runs. For each of the generated architectures that take it: the load says bf16 is used, the
+// probabilities are other than with F32 (the shorter type rounds), and near them -- with the prompt in one batch and a
+// token at a time, where the delta net of Qwen3.5 reads its F32 state in every ubatch.
+static void bf16_activations_are_used_on_a_device_that_supports_them() {
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    for (const tiny_model_spec &spec : {tiny_model_spec::llama("jllama-c-api-act-type-llama"),
+                                        tiny_model_spec::llama_moe("jllama-c-api-act-type-moe"),
+                                        tiny_model_spec::qwen35("jllama-c-api-act-type-qwen35"),
+                                        tiny_model_spec::qwen35moe("jllama-c-api-act-type-qwen35moe")}) {
+        SCOPED_TRACE(spec.prefix);
+        const std::string path = write_tiny_q8_0_gguf(spec);
+        for (const char *ubatch : {"512", "1"}) {
+            SCOPED_TRACE(std::string("-ub ") + ubatch);
+            const std::vector<std::string> extra = server.offload({"-ub", ubatch});
+            const act_type_run f32 = run_with_act_type(path, extra, "f32");
+            const act_type_run bf16 = run_with_act_type(path, extra, "bf16");
+            ASSERT_FALSE(f32.answer.is_null());
+            ASSERT_FALSE(bf16.answer.is_null());
+            EXPECT_EQ(f32.log.find("act_type = bf16"), std::string::npos) << f32.log;
+            EXPECT_NE(bf16.log.find("act_type = bf16"), std::string::npos) << bf16.log;
+            EXPECT_EQ(bf16.log.find("act_type = bf16 is not used"), std::string::npos) << bf16.log;
+            EXPECT_NE(bf16.answer.at("completion_probabilities"), f32.answer.at("completion_probabilities"))
+                << "the activations were not computed in BF16";
+            expect_same_greedy_answer(f32.answer, bf16.answer, 0.05);
+        }
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
+// In a process of its own, so that the server's device is RPC0 whatever ran before.
+TEST(CApiActType, Bf16ActivationsAreUsedOnADeviceThatSupportsThem) {
+    in_a_process_of_its_own(&bf16_activations_are_used_on_a_device_that_supports_them);
+}
+
+// Where BF16 activations cannot be used, llama.cpp says why and computes in F32: the answer is the one without the
+// option, bit for bit.
+static void bf16_activations_that_cannot_be_used_leave_the_answer_as_it_is() {
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    tiny_model_spec llama = tiny_model_spec::llama("jllama-c-api-act-type-unused");
+    const std::string quantized = write_tiny_q8_0_gguf(llama);
+    const std::string f32_weights = write_tiny_llama_gguf(llama);
+    const std::string other_arch = write_tiny_q8_0_gguf(tiny_model_spec::qwen3vl("jllama-c-api-act-type-qwen3vl"));
+    const std::string lora = write_tiny_adapter("jllama-c-api-act-type-lora");
+    ASSERT_FALSE(f32_weights.empty());
+    ASSERT_FALSE(lora.empty());
+    const struct {
+        const char *what;
+        std::string path;
+        std::vector<std::string> extra;
+        const char *reason;
+    } cases[] = {
+        {"every layer on the CPU", quantized, {}, "layer 0 is on the CPU"},
+        {"one layer on the CPU", quantized, server.offload({}, "2"), "layer 0 is on the CPU"},
+        {"F32 weights", f32_weights, server.offload(), "no matmul writes a bf16 result"},
+        {"an architecture without BF16", other_arch, server.offload(), "the model architecture is not supported"},
+        {"a KV cache on the CPU", quantized, server.offload({"--no-kv-offload"}), "the KV cache must be offloaded"},
+        {"a LoRA adapter", quantized, server.offload({"--lora", lora}), "LoRA adapters are not supported"},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.what);
+        const act_type_run bf16 = run_with_act_type(c.path, c.extra, "bf16");
+        ASSERT_FALSE(bf16.answer.is_null());
+        EXPECT_NE(bf16.log.find(std::string("act_type = bf16 is not used, ") + c.reason), std::string::npos)
+            << bf16.log;
+        const act_type_run f32 = run_with_act_type(c.path, c.extra, "f32");
+        EXPECT_EQ(bf16.answer.at("completion_probabilities"), f32.answer.at("completion_probabilities"));
+    }
+    // another type is refused by the parse, and the process goes on
+    expect_load_refused(quantized, {"--act-type", "f16"}, {"--act-type", "f16"}, reason_in::error);
+    std::error_code ignored;
+    for (const std::string &file : {quantized, f32_weights, other_arch, lora}) {
+        std::filesystem::remove(file, ignored);
+    }
+}
+
+TEST(CApiActType, Bf16ActivationsThatCannotBeUsedLeaveTheAnswerAsItIs) {
+    in_a_process_of_its_own(&bf16_activations_that_cannot_be_used_leave_the_answer_as_it_is);
 }
 
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
@@ -25879,8 +26002,7 @@ TEST(CApiEagle3, ADraftOverTheLlamaDecoderDraftsAndAnswersTheSameWithout) {
     // The layout of upstream's Llama 3.1 EAGLE-3 conversions: the draft's own head over a draft
     // vocabulary smaller than the target's, which d2t maps to the target's ids, and the target's token
     // embedding.
-    tiny_model_spec target;
-    target.prefix = "jllama-eagle3-llama";
+    tiny_model_spec target = tiny_model_spec::llama("jllama-eagle3-llama");
     expect_eagle3_drafts_and_answers_the_same(target, true);
 }
 
@@ -25891,8 +26013,7 @@ TEST(CApiEagle3, ADraftForATargetOfMoreLayersFailsTheLoadByItsReason) {
     // patches/0082 turned into a draft refused at set-up. Since b13234 (#29286) the draft's context checks the
     // layers against the target when it is created, and the load fails naming them (0082 was dropped); the
     // process goes on, and the target loads without the draft.
-    tiny_model_spec target;
-    target.prefix = "jllama-eagle3-larger";
+    tiny_model_spec target = tiny_model_spec::llama("jllama-eagle3-larger");
     target.n_layer = 3;
     const std::string path = write_tiny_llama_gguf(target);
     tiny_model_spec larger = target;
@@ -26005,8 +26126,7 @@ TEST(CApiTokenizeRequest, ParseSpecialDecidesWhetherTheTextOfAControlTokenIsThat
 }
 
 TEST(CApiTokenizers, ABpeVocabularyAppliesItsMergesAndTheByteVocabularyHasNone) {
-    tiny_model_spec merged;
-    merged.prefix = "jllama-bpe-merges";
+    tiny_model_spec merged = tiny_model_spec::llama("jllama-bpe-merges");
     merged.tokenizer = tiny_model_spec::tokenizer_kind::BPE_MERGES;
     const std::string merged_path = write_tiny_llama_gguf(merged);
     const std::string bytes_path = write_tiny_llama_gguf("jllama-bpe-bytes");
@@ -26042,8 +26162,7 @@ namespace {
 // vocabulary does not have stays bytes, and a word that holds one is looked up whole, not by its parts.
 void expect_ignore_merges_takes_the_word_whole(const char *flagged_pre, const char *plain_pre, const char *prefix) {
     const auto write_with_pre = [prefix](const char *pre) {
-        tiny_model_spec spec;
-        spec.prefix = std::string(prefix) + "-" + pre;
+        tiny_model_spec spec = tiny_model_spec::llama(std::string(prefix) + "-" + pre);
         spec.pre_tokenizer = pre;
         spec.unmerged_tokens = {"hello", "\xC4\xA0world"}; // Ġ: GPT-2's byte-level space
         return write_tiny_llama_gguf(spec);
@@ -26217,8 +26336,7 @@ TEST_P(CApiPreTokenizerSplits, TheTokensShowWhereThePreTokenizerSplits) {
     // The pre-tokenizers are byte-order independent (unicode_cpt_flags decodes its bits on big-endian hosts too),
     // so these rows run unchanged under qemu on s390x.
     const pre_tokenizer_split &row = GetParam();
-    tiny_model_spec spec;
-    spec.prefix = std::string("jllama-bpe-split-") + row.name;
+    tiny_model_spec spec = tiny_model_spec::llama(std::string("jllama-bpe-split-") + row.name);
     spec.pre_tokenizer = row.pre;
     spec.extra_merges = row.merges;
     const std::string path = write_tiny_llama_gguf(spec);
@@ -26244,8 +26362,7 @@ TEST(CApiTokenizers, ARaonVocabularyComposesAccentsBeforeItSplits) {
     // CApiPreTokenizerSplits (RaonGroupsDigitsFromTheRight). Coverage of upstream's tokenizer (TODO UP4), measured
     // working when it came.
     const auto write_with_pre = [](const char *pre, const char *prefix) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
+        tiny_model_spec spec = tiny_model_spec::llama(prefix);
         spec.pre_tokenizer = pre;
         spec.extra_merges = {"1 2", "12 3", "2 3", "23 4", "5 6", "56 7"};
         return write_tiny_llama_gguf(spec);
@@ -26285,8 +26402,7 @@ TEST(CApiTokenizers, ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges) {
         }
         return out;
     };
-    tiny_model_spec spec;
-    spec.prefix = "jllama-bpe-youtu-case";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-bpe-youtu-case");
     spec.pre_tokenizer = "youtu";
     // 256 get, 257 User, 258 By, 259 ID, 260 " HTTPServer", 261 "\xC3\x80" "bc", 262 "D\xC3\x89" "f"
     spec.unmerged_tokens = {"get",
@@ -26323,8 +26439,7 @@ TEST(CApiTokenizers, ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges) {
 }
 
 TEST(CApiTokenizers, ASentencePieceVocabularyTokenizesWordsAndRoundTrips) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-spm";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-spm");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -26371,8 +26486,7 @@ TEST(CApiTokenizers, ASentencePieceVocabularyWithPrependSchemeFirstPutsItsSpaceB
     // /detokenize does, so the first piece keeps its space either way; llama_detokenize() itself takes
     // it off for "first".
     const auto ids_and_text = [](const std::string &scheme) {
-        tiny_model_spec spec;
-        spec.prefix = "jllama-spm-prepend";
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-spm-prepend");
         spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
         spec.metaspace_prepend_scheme = scheme;
         const std::string path = write_tiny_llama_gguf(spec);
@@ -26419,8 +26533,7 @@ TEST(CApiTokenizers, ABpeVocabularyWithPrependSchemeAlwaysStartsEveryWordWithThe
     // byte vocabulary alone it would be dropped: the bytes of its raw UTF-8 are no tokens there).
     const std::string metaspace = "\xE2\x96\x81";
     const auto spec_with = [&](const char *prefix, const std::string &scheme) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
+        tiny_model_spec spec = tiny_model_spec::llama(prefix);
         spec.unmerged_tokens = {metaspace};
         spec.metaspace_prepend_scheme = scheme;
         return spec;
@@ -26449,11 +26562,9 @@ TEST(CApiTokenizers, ABpeVocabularyWithPrependSchemeAlwaysStartsEveryWordWithThe
 }
 
 TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoPieceFor) {
-    tiny_model_spec plain;
-    plain.prefix = "jllama-spm-plain";
+    tiny_model_spec plain = tiny_model_spec::llama("jllama-spm-plain");
     plain.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
-    tiny_model_spec bytes;
-    bytes.prefix = "jllama-spm-bytes";
+    tiny_model_spec bytes = tiny_model_spec::llama("jllama-spm-bytes");
     bytes.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
     const std::string plain_path = write_tiny_llama_gguf(plain);
     const std::string bytes_path = write_tiny_llama_gguf(bytes);
@@ -26535,8 +26646,7 @@ TEST(CApiTokenizers, AReasoningBudgetMessageOfTheLoadThatTheVocabularyCannotSpel
     // request's body, where the completion schema tokenizes it, and a character the vocabulary cannot spell then
     // failed every chat request with a thinking template as the request's fault (JLLAMA_STATUS_INVALID_REQUEST,
     // 400). It is the load's: refused there, naming the option.
-    tiny_model_spec plain;
-    plain.prefix = "jllama-spm-budget-message";
+    tiny_model_spec plain = tiny_model_spec::llama("jllama-spm-budget-message");
     plain.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
     const std::string path = write_tiny_llama_gguf(plain);
     ASSERT_FALSE(path.empty());
@@ -26555,8 +26665,7 @@ TEST(CApiTokenizers, AReasoningBudgetMessageOfTheLoadThatTheVocabularyCannotSpel
 }
 
 TEST(CApiTokenizers, AUnigramVocabularyTakesTheBestScoringPiecesAndEndsWithItsEos) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-unigram";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-unigram");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::UNIGRAM;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -26590,8 +26699,7 @@ TEST(CApiTokenizers, AUnigramVocabularyWithByteTokensSpellsACharacterItHasNoPiec
     // character it has no piece for as its UTF-8 bytes, as SentencePiece does; until b13460 it was one <unk>, and
     // the character was lost in a round trip. The plain Unigram vocabulary keeps the <unk>
     // (AUnigramVocabularyTakesTheBestScoringPiecesAndEndsWithItsEos).
-    tiny_model_spec spec;
-    spec.prefix = "jllama-unigram-bytes";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-unigram-bytes");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::UNIGRAM_BYTES;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -26614,8 +26722,7 @@ TEST(CApiTokenizers, TheExaoneMoePreTokenizerKeepsTheSpacesBeforePunctuation) {
     // put the pieces together without that pass.
     for (const std::string pre : {"exaone-moe", "default"}) {
         SCOPED_TRACE(pre);
-        tiny_model_spec spec;
-        spec.prefix = "jllama-exaone-moe-" + pre;
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-exaone-moe-" + pre);
         spec.pre_tokenizer = pre;
         const std::string path = write_tiny_llama_gguf(spec);
         ASSERT_FALSE(path.empty());
@@ -26641,8 +26748,7 @@ TEST(CApiTokenizers, TheExaoneMoePreTokenizerKeepsTheSpacesBeforePunctuation) {
 }
 
 TEST(CApiTokenizers, AnRwkvVocabularyMatchesTheLongestTokenGreedily) {
-    tiny_model_spec spec;
-    spec.prefix = "jllama-rwkv-vocab";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-rwkv-vocab");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::RWKV;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -26708,8 +26814,7 @@ const char *const ONE_TOOL =
 class CApiStructured : public SharedModel<CApiStructured> {
   protected:
     static void SetUpTestSuite() {
-        tiny_model_spec spec;
-        spec.prefix = "jllama-structured";
+        tiny_model_spec spec = tiny_model_spec::llama("jllama-structured");
         spec.eos = 4;
         spec.eos_is_control = true; // or the end byte is part of the answer, which is then no JSON
         path_ = write_tiny_llama_gguf(spec);
@@ -26844,8 +26949,7 @@ TEST(CApiStructuredSentencePiece, ASchemaHoldsTheChatAnswerOfAVocabularyThatJoin
     // the grammar got "|im_start|>..." and refused it: every chat request with a response_format,
     // json_schema or a server --json-schema failed ("Failed to initialize samplers"; measured with CI's
     // AMD-Llama-135m draft model). The grammar is fed the token of what the piece holds besides the space.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-structured-spm";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-structured-spm");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
     spec.extra_pieces = {"\xE2\x96\x81<"};
     const std::string path = write_tiny_llama_gguf(spec);
@@ -26873,8 +26977,7 @@ TEST(CApiStructuredSentencePiece, AGenerationPromptTheGrammarRefusesFailsTheRequ
     // patches/0095 frees the grammar sampler there, which the request would leak otherwise, and rethrows the
     // grammar's own exception, whose message names the reason. This test is the path's only runner: the
     // message holds in every build, the free only under LeakSanitizer (ASAN_OPTIONS=detect_leaks=1).
-    tiny_model_spec spec;
-    spec.prefix = "jllama-structured-spm-refused";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-structured-spm-refused");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
     spec.extra_pieces = {"\xE2\x96\x81<", "\xE2\x96\x81<|"}; // llama.cpp merges a pair only into a piece, so " <" too
     const std::string path = write_tiny_llama_gguf(spec);
@@ -26911,8 +27014,7 @@ TEST(CApiServerJsonSchema, TheServersJsonSchemaHoldsAChatAnswerWithoutAFormatOfI
     // b12853 (#31862): --json-schema (ModelParameters.setJsonSchema) holds a chat answer too, through the
     // chat template's own grammar, unless the request names its own response_format, json_schema or
     // grammar, or offers tools to call. A raw completion was held by it before as now.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-server-json-schema";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-server-json-schema");
     spec.eos = 4;
     spec.eos_is_control = true;
     const std::string path = write_tiny_llama_gguf(spec);
@@ -27001,17 +27103,6 @@ std::vector<non_ascii_place> non_ascii_places(const std::string &prefix) {
 
 std::filesystem::path in_place(const non_ascii_place &p, const std::string &suffix) {
     return p.dir / std::filesystem::u8path(p.stem + suffix);
-}
-
-// A LoRA adapter for write_tiny_llama_gguf()'s model (rank 4 on attn_k and attn_v).
-std::string write_tiny_lora_for_paths() {
-    jllama_test::tiny_lora lora("llama", 7, 4.0f, 4u * 1024 * 1024);
-    for (int il = 0; il < N_LAYER; ++il) {
-        for (const char *name : {"attn_k", "attn_v"}) {
-            lora.adapt(jllama_test::block(il) + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
-        }
-    }
-    return lora.write("jllama-c-api-utf8-lora");
 }
 
 } // namespace
@@ -27177,7 +27268,7 @@ TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
     std::string shard;
     const std::string split = write_tiny_llama_gguf("jllama-c-api-utf8-split", false, '>', {}, &shard);
     const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-utf8-mmproj");
-    const std::string lora = write_tiny_lora_for_paths();
+    const std::string lora = write_tiny_adapter("jllama-c-api-utf8-lora");
     ASSERT_FALSE(model.empty());
     ASSERT_FALSE(split.empty());
     ASSERT_FALSE(mmproj.empty());
@@ -28406,8 +28497,7 @@ TEST(CApiNonAsciiPaths, ArgumentFilesAreReadUnderNonAsciiNames) {
     // effect. Outside Windows a path is bytes and this passes with or without the patch; only a
     // Windows job can turn it red (see TheProcessReadsANarrowPathInACodePageOtherThanUtf8). The
     // model ends its answers with a control token of its own, so a grammar's answer is its text only.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-utf8-argfiles";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-utf8-argfiles");
     spec.eos = 4;
     spec.eos_is_control = true;
     const std::string model = write_tiny_llama_gguf(spec);
@@ -29166,8 +29256,7 @@ TEST(CApiTokenizers, AVocabOnlyModelRendersThePiecesAsTheFullModelDoes) {
     // jllama_tokenize_json with pieces on a --vocab-only model rendered a special token as "" (it asked
     // for the pieces without the special tokens) and cut a piece at 256 bytes; the full model renders
     // "<s>". Both answer the same JSON now.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-vocab-pieces";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-vocab-pieces");
     spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -29302,10 +29391,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
     // ggml_build_backward_expand ended the process (GGML_ABORT) on an op ggml_compute_backward has no case
     // for, so fine-tuning a mixture of experts, a recurrent model, Gemma 4 or Cohere2 ended the JVM;
     // patches/0044 refuses the model before the backward graph is built and names the op
-    tiny_model_spec moe;
-    moe.prefix = "jllama-c-api-train-moe";
-    moe.n_expert = 4;
-    moe.n_expert_used = 2;
+    tiny_model_spec moe = tiny_model_spec::llama_moe("jllama-c-api-train-moe");
     const struct {
         const char *name;
         tiny_model_spec spec;
@@ -29318,6 +29404,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         // the TANH of its soft-capping until b12768, which gives TANH a backward pass
         {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-train-gemma4"), "GEGLU"},
         {"qwen3next", tiny_model_spec::qwen3next("jllama-c-api-train-qwen3next"), "MUL_MAT_ID"},
+        {"qwen35moe", tiny_model_spec::qwen35moe("jllama-c-api-train-qwen35moe"), "MUL_MAT_ID"},
         {"zaya1", tiny_model_spec::zaya1("jllama-c-api-train-zaya1"), "MUL_MAT_ID"},
         {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
@@ -29360,10 +29447,7 @@ TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTh
     // only before a training step: an evaluation-only epoch of a mixture of experts ended the process in
     // ggml_build_backward_expand (MUL_MAT_ID). The trainer of this library refuses such a split, but
     // libllama's own llama_opt_epoch is upstream's C API, which the library jars ship (TODO Tp3).
-    tiny_model_spec moe;
-    moe.prefix = "jllama-c-api-eval-epoch-moe";
-    moe.n_expert = 4;
-    moe.n_expert_used = 2;
+    tiny_model_spec moe = tiny_model_spec::llama_moe("jllama-c-api-eval-epoch-moe");
     const std::string path = write_tiny_llama_gguf(moe);
     ASSERT_FALSE(path.empty());
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -29414,8 +29498,7 @@ TEST(CApiTrainer, AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresTh
     // differentiates src[0] and src[1] only, as if the scale were 1, so every gradient through a scaled
     // weight was off by its scale and such a model trained without an error, wrongly. patches/0044 refuses
     // it now and names the matmul; the same model with the scale folded into its weights trains.
-    tiny_model_spec scaled;
-    scaled.prefix = "jllama-c-api-train-scaled";
+    tiny_model_spec scaled = tiny_model_spec::llama("jllama-c-api-train-scaled");
     scaled.weight_scale = 2.0f;
     tiny_model_spec folded = scaled;
     folded.prefix = "jllama-c-api-train-folded";
@@ -29496,8 +29579,7 @@ TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
     // makes the whole context one ubatch (the K and V projections get their gradient only then) the attention
     // transposes them; the view's gradient came back transposed into ACC, whose CPU kernel ended the process
     // (GGML_ASSERT(nb10 == sizeof(float))). It trains now, the rows of the query, key and value heads alike.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-train-qkv";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-train-qkv");
     spec.fused_qkv = true;
     const std::string model = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(model.empty());
@@ -29753,8 +29835,7 @@ TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
     if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-train-oom";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-train-oom");
     spec.n_ctx_train = 12288;
     const std::string model = death_test_model(spec);
     ASSERT_FALSE(model.empty());
@@ -29780,8 +29861,7 @@ TEST(CApiTrainer, ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName
     if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-train-graph-oom";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-train-graph-oom");
     spec.n_ctx_train = 12288;
     const std::string model = death_test_model(spec);
     ASSERT_FALSE(model.empty());
@@ -32291,8 +32371,7 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         EXPECT_TRUE(common_log_get_running(log)) << "a load that failed after its parse disabled the log";
         EXPECT_EQ(common_log_get_verbosity_thold(), verbosity);
         EXPECT_FALSE(common_log_get_prefix(log));
-        tiny_model_spec plain;
-        plain.prefix = "jllama-c-api-log-refused-parse-spm";
+        tiny_model_spec plain = tiny_model_spec::llama("jllama-c-api-log-refused-parse-spm");
         plain.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
         const std::string spm = write_tiny_llama_gguf(plain);
         ASSERT_FALSE(spm.empty());
@@ -34347,8 +34426,7 @@ TEST(CApiSlotFiles, ASlotSavedWithALargerContextIsRefusedByASmallerOne) {
     // but not the slot: the restored prompt is longer than the slot ("does not fit in the slot
     // context"). Both are invalid requests that leave the slot empty, and the same file restores into
     // a -c 512 load again, which shows the refusals are the size's.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-slot-larger";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-slot-larger");
     spec.n_ctx_train = 1024; // or every slot is capped at the 128 of the default model
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -35168,8 +35246,7 @@ TEST(CApiPromptSharing, ASecondSlotCopiesThePrefixItSharesWithABusySlot) {
     // the shared cells (seq_cp) instead of evaluating them again. Here two prompts of 400 shared characters and
     // different tails are sent while the loop is held, so both start in its first step: the second copies the
     // prefix and evaluates its tail alone, and each answers what it answers alone.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-share-prompt";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-share-prompt");
     spec.n_ctx_train = 2048;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -35229,8 +35306,7 @@ TEST(CApiPreemption, AFullUnifiedCachePausesARequestAndBothAnswerAsAlone) {
     // Two requests of 60 prompt and 100 generated tokens each fit a cache of 256 cells alone, not together; started
     // in the held loop's first step, both answer what they answer alone. --no-kv-unified-preempt is the behaviour
     // before: a request fails. The pauses are counted in getMetrics()'s n_kv_preempted_total.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-kv-preempt";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-kv-preempt");
     spec.n_ctx_train = 256;
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
@@ -35757,8 +35833,7 @@ json flag_tool(const char *name) {
 // parser refuses ("does not match the expected peg-native format") -- what the random model of one
 // platform did and another's did not, until the generator was the same on every platform.
 std::string write_named_tool_model(const std::string &prefix) {
-    tiny_model_spec spec;
-    spec.prefix = prefix;
+    tiny_model_spec spec = tiny_model_spec::llama(prefix);
     spec.eos = 4;
     spec.eos_is_control = true;
     spec.n_ctx_train = 2048;
@@ -36018,8 +36093,7 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
     // a logit bias on <function, a smaller one on </function> (its parameters would go on until n_predict)
     // and one on the end-of-generation byte: whichever tool is named or allowed is the one called.
     // Without the patch the greedy model called the same tool either way.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-minicpm5-named-tool";
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-minicpm5-named-tool");
     spec.n_ctx_train = 512; // the server caps a slot at the training context
     spec.eos = 4;
     spec.eos_is_control = true; // or the end byte is text after the call, which MiniCPM5's parser refuses

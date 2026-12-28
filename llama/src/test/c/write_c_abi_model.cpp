@@ -21,9 +21,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: jllama_c_abi_model <output.gguf>\n");
         return 1;
     }
-    jllama_test::tiny_model_spec spec;
-    spec.prefix = "jllama-c-abi-model";
-    const std::string written = jllama_test::write_tiny_llama_gguf(spec);
+    const std::string written = jllama_test::write_tiny_llama_gguf("jllama-c-abi-model");
     if (written.empty()) {
         std::fprintf(stderr, "jllama_c_abi_model: the model could not be written\n");
         return 1;
