@@ -67,7 +67,7 @@ SPDX-License-Identifier: MIT
 		     the java-llama.cpp reactor. Overridable, e.g. -Dllama.version=5.3.0-SNAPSHOT to try a
 		     newer core from the snapshot repository below. -->
 		<llama.version>${project.version}</llama.version>
-		<atmosphere.version>4.0.81</atmosphere.version>
+		<atmosphere.version>4.0.83</atmosphere.version>
 		<jline.version>4.7.1</jline.version>
 		<jetty.version>12.1.16</jetty.version>
 		<acp.version>0.84.0</acp.version>

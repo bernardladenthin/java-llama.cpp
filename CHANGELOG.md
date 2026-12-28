@@ -491,7 +491,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
-- **`llama-langchain4j` over langchain4j 1.25.0**: an exception the handler's `onError` throws comes out of
+- **`llama-langchain4j` over langchain4j 1.25.1**: an exception the handler's `onError` throws comes out of
   `JllamaStreamingChatModel.chat()` once the stream is over, langchain4j's own contract since 1.25.0 (it was logged and
   dropped); the stream still goes on after it.
 - **The C++ tests' model generator shares its file handling** (`tiny_llama_gguf.hpp`): one path helper for the
@@ -612,7 +612,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
   maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
   with the sibling repositories;
-  in the standalone `llama-atmosphere-agent` **Atmosphere 4.0.81, Jetty 12.1.16 and the ACP SDK 0.84.0** (no
+  in the standalone `llama-atmosphere-agent` **Atmosphere 4.0.83, Jetty 12.1.16 and the ACP SDK 0.84.0** (no
   production code change needed), maven-source-plugin 3.5.0 and maven-surefire-plugin 3.7.0; exec-maven-plugin 3.8.0
   there and in `examples/server`. The two standalone poms had stayed behind the reactor's surefire and exec
   plugins, since Dependabot reads only the root pom and its modules. The agent also takes **JLine 4.7.1**, whose
