@@ -242,6 +242,9 @@ public enum ModelOption {
     /** CLI option {@code --moe-cache-cpu-share}. */
     MOE_CACHE_CPU_SHARE("--moe-cache-cpu-share"),
 
+    /** CLI option {@code --moe-cache-host-mib}. */
+    MOE_CACHE_HOST_MIB("--moe-cache-host-mib"),
+
     /** CLI option {@code --moe-cache-mib}. */
     MOE_CACHE_MIB("--moe-cache-mib"),
 

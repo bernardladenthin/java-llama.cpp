@@ -1044,6 +1044,21 @@ public class ModelParametersTest {
     }
 
     // -------------------------------------------------------------------------
+    // setMoeCacheHostMib (llama.cpp b13758)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testSetMoeCacheHostMib() {
+        assertThat(new ModelParameters().setMoeCacheHostMib(4096).parameters.get("--moe-cache-host-mib"), is("4096"));
+        assertThat(new ModelParameters().setMoeCacheHostMib(0).parameters.get("--moe-cache-host-mib"), is("0"));
+    }
+
+    @Test
+    public void testSetMoeCacheHostMibRejectsNegative() {
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setMoeCacheHostMib(-1));
+    }
+
+    // -------------------------------------------------------------------------
     // setMoeCacheCpuShare (llama.cpp b12191)
     // -------------------------------------------------------------------------
 

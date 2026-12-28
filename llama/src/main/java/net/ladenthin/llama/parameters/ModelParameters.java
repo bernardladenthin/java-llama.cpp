@@ -1243,9 +1243,41 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Put a tier of {@code mib} MiB of host memory between the MoE expert cache and the model files, for
+     * a model whose experts do not fit in the RAM.
+     *
+     * <p>Such experts are read from the memory-mapped files whenever the cache of
+     * {@link #setMoeCacheMib(int)} misses. The tier keeps the most recently used of them: a miss it holds
+     * is uploaded from it, a miss of both is read into it first. With several GPUs it is split among them
+     * like the cache. Upstream {@code --moe-cache-host-mib} (llama.cpp b13758, EXPERIMENTAL there);
+     * {@code 0} uses no tier, also with {@link #enableMoeCacheFit()}, which may pick one when this is not
+     * called; without it no tier is the default.</p>
+     *
+     * <p>llama.cpp refuses a tier without {@link #setMoeCacheMib(int)} or {@link #enableMoeCacheFit()}: the
+     * model does not load. It allocates none for experts the device cache holds all of, and none for
+     * experts in the GPU's pinned host memory ({@link #setLoadMode} {@code NONE}, {@code MLOCK} or
+     * {@code DIO}). What the tier served is logged when the model is closed (INFO line
+     * {@code llama_moe_cache: device misses: host hits = ...}).</p>
+     *
+     * @param mib the size of the tier in MiB, {@code 0} for none
+     * @return this builder
+     * @throws IllegalArgumentException if {@code mib} is negative (upstream rejects it as well)
+     */
+    public ModelParameters setMoeCacheHostMib(int mib) {
+        if (mib < 0) {
+            throw new IllegalArgumentException(
+                    "Invalid moe-cache-host-mib value: " + mib + " (must be >= 0; 0 = no host tier)");
+        }
+        return putScalar(ModelOption.MOE_CACHE_HOST_MIB, mib);
+    }
+
+    /**
      * Let llama.cpp choose the MoE cache arguments that are not given from the free memory of the
      * devices and the CPUs ({@code --moe-cache-fit}, llama.cpp b13435): the experts kept on the CPU,
-     * {@link #setMoeCacheMib(int)}, {@link #setLoadMode}, the thread counts and the batch sizes. An
+     * {@link #setMoeCacheMib(int)}, {@link #setLoadMode}, the thread counts and the batch sizes, and since
+     * b13758 the host tier of {@link #setMoeCacheHostMib(int)}: what the other weights, 4 GiB and the prompt
+     * cache's limit ({@link #setCacheRamMib(int)}) leave, when that is 1 GiB or more, the experts are
+     * memory-mapped and do not fit in the RAM, and the GPU has memory of its own. An
      * argument the caller set is kept. It acts once, when the model loads; on a host without a GPU it
      * changes nothing (llama.cpp logs "no device to offload to, nothing is changed"), and with
      * {@code --split-mode tensor} neither.
