@@ -12794,6 +12794,36 @@ TEST(CApiReceive, ATaskIsReceivedOnOneThreadAtATime) {
     std::filesystem::remove(path, ignored);
 }
 
+namespace {
+
+// Two chats that differ in their last user message only, on a sliding-window model of the generator: the second has
+// to take everything before that message from the context checkpoint at its start. `first_message` is the content of
+// the conversation's first user message. The answer after it is longer than the 256 cells the sliding-window cache
+// keeps, and so is the last user message: the positions before it are gone once it is evaluated, and the
+// sliding-window layer can go back there only from a checkpoint.
+void expect_an_edit_of_the_last_user_message_reuses_the_rest(jllama_model *model, const json &first_message) {
+    const std::string answer = repeated("a small picture of a few colours. ", 12);
+    const std::string question = repeated(" and tell me more about the colours", 10);
+    const auto chat = [&](const std::string &start) {
+        const json request = {{"messages", json::array({{{"role", "user"}, {"content", first_message}},
+                                                        {{"role", "assistant"}, {"content", answer}},
+                                                        {{"role", "user"}, {"content", start + question}}})},
+                              {"max_tokens", 1},
+                              {"temperature", 0}};
+        return chat_completion_of(model, request.dump());
+    };
+    const json first = chat("first");
+    const json second = chat("again");
+    ASSERT_TRUE(first.contains("timings")) << first.dump();
+    ASSERT_TRUE(second.contains("timings")) << second.dump();
+    EXPECT_GE(timing_of(second, "cache_n"), static_cast<int>(answer.size())) << second.dump();
+    EXPECT_LT(timing_of(second, "prompt_n"), timing_of(first, "prompt_n") - static_cast<int>(answer.size()))
+        << "the whole conversation was evaluated again: " << first.dump() << "\n"
+        << second.dump();
+}
+
+} // namespace
+
 TEST(CApiVisionCheckpoints, AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUserMessage) {
     // TODO CT2: a chat task's message spans are found in its tokens (apply_chat_session), and the engine
     // set them while a task with media had none yet -- the worker tokenized it later -- so a multimodal
@@ -12809,42 +12839,31 @@ TEST(CApiVisionCheckpoints, AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUs
     ASSERT_FALSE(mmproj.empty());
     jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-np", "1", "-b", "16", "-ub", "16"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    // longer than the 256 cells the sliding-window cache keeps, so that its early positions are gone
-    std::string answer;
-    for (int i = 0; i < 12; i++) {
-        answer += "a small picture of a few colours. ";
-    }
-    const auto chat = [model, &answer](const std::string &last) {
-        const json image = image_url_part();
-        const json request = {
-            {"messages",
-             json::array({{{"role", "user"},
-                           {"content", json::array({image, {{"type", "text"}, {"text", "what is in this picture"}}})}},
-                          {{"role", "assistant"}, {"content", answer}},
-                          {{"role", "user"}, {"content", last}}})},
-            {"max_tokens", 1},
-            {"temperature", 0}};
-        return chat_completion_of(model, request.dump());
-    };
-    // a last user message longer than that cache too: the positions before it are gone once it is
-    // evaluated, so the sliding-window layer can go back to its start only from a checkpoint there
-    std::string question;
-    for (int i = 0; i < 10; i++) {
-        question += " and tell me more about the colours";
-    }
-    const json first = chat("first" + question);
-    const json second = chat("again" + question);
-    ASSERT_TRUE(second.contains("timings")) << second.dump();
-    const int whole = first.at("timings").at("prompt_n").get<int>();
-    const int again = second.at("timings").at("prompt_n").get<int>();
-    // the second chat takes everything before its last user message from the checkpoint there, and
-    // evaluates that message and the generation prompt
-    EXPECT_GT(second.at("timings").at("cache_n").get<int>(), 0) << second.dump();
-    EXPECT_LT(again, whole) << "the whole conversation was evaluated again: " << first.dump() << "\n" << second.dump();
+    expect_an_edit_of_the_last_user_message_reuses_the_rest(
+        model, json::array({image_url_part(), {{"type", "text"}, {"text", "what is in this picture"}}}));
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
     std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiChatCheckpoints, AMinistral3ChatKeepsACheckpointAtTheStartOfItsLastUserMessage) {
+    // b13785 (#35511): the Ministral 3 parser names the start of a user message, [INST], as Mistral's other formats
+    // do. Without the delimiter the server found no user message in the prompt and kept no context checkpoint at the
+    // start of the last one, so an edit of it evaluated the whole conversation again on a model with a sliding
+    // window or a recurrent state. Upstream's own template, read from the fetched tree.
+    const std::string tmpl = upstream_template("mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Ministral 3 template is not in the fetched llama.cpp tree";
+    tiny_model_spec spec = tiny_model_spec::swa(16, "jllama-c-api-ministral3-swa");
+    spec.n_ctx_train = 4096; // the server caps a slot at the trained context
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "4096", "-np", "1", "-b", "16", "-ub", "16", "--chat-template", tmpl});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    expect_an_edit_of_the_last_user_message_reuses_the_rest(model, "what is in this picture");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiVisionEmbeddings, AModelWithoutCausalAttentionEmbedsTheImagesOfSeveralInputsAsEachAlone) {
@@ -14074,6 +14093,51 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
     EXPECT_EQ(lines.count("context checkpoint(s) from"), 1) << "the restore read no checkpoints";
 
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiSlotFiles, ASlotFileOfAFullSizeWindowCacheHoldsThePromptBeforeTheWindow) {
+    // b13791 (#34469): with --swa-full the cache of the sliding-window layers has room for the whole context, but a
+    // save left out every cell the window had passed, and a new token could take such a cell. A restored slot could
+    // therefore not go back further than the window: a prompt that leaves the saved one earlier was evaluated from its
+    // start. The reference is the same edit without the file in between.
+    constexpr int WINDOW = 16;
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(WINDOW, "jllama-c-api-slot-swa-full"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-slots-swa-full");
+    jllama_model *model =
+        load_tiny(path, {"--swa-full", "--slot-save-path", utf8_string(dir), "--cache-ram", "0", "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string common = "The start both prompts share. ";
+    const std::string saved_end = "The first ending is a happy one.";
+    ASSERT_GT(saved_end.size(), static_cast<size_t>(WINDOW)) << "the prompts part before the saved state's window";
+    const auto answer = [model](const std::string &prompt) {
+        return completion_of(
+            model, json{{"prompt", prompt}, {"temperature", 0}, {"n_predict", 4}, {"cache_prompt", true}}.dump());
+    };
+    const auto slot = [model](jllama_slot_op action, const char *file) {
+        Owned response;
+        EXPECT_EQ(jllama_slot_action(model, action, 0, file, &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    };
+    constexpr const char *FILE_NAME = "swa-full.bin";
+    const std::string other_end = "But the second was sad.";
+
+    answer(common + saved_end);
+    const json live = answer(common + other_end);
+    EXPECT_GE(timing_of(live, "cache_n"), static_cast<int>(common.size()) - 1) << live.dump();
+
+    slot(JLLAMA_SLOT_ERASE, nullptr);
+    answer(common + saved_end);
+    slot(JLLAMA_SLOT_SAVE, FILE_NAME);
+    answer("Something else that is longer than the window of the model.");
+    slot(JLLAMA_SLOT_RESTORE, FILE_NAME);
+    const json restored = answer(common + other_end);
+    expect_same_timings(live, restored, {"cache_n", "prompt_n"});
+    EXPECT_EQ(restored.at("content"), live.at("content"));
+
+    jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
     std::filesystem::remove_all(dir, ignored);

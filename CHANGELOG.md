@@ -808,6 +808,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13791** (from b13762, 29 upstream commits). With `enableSwaFull()` a saved slot of a model with a sliding
+  attention window holds the whole prompt, so a restored slot can go back further than the window (#34469). A context shift
+  no longer scales the cached keys once more on a model with YaRN or an attention factor of its own, whose answers got
+  worse with every shift (#36012). An edited last message of a Ministral 3 chat reuses the conversation before it on a
+  model that keeps context checkpoints (#35511), and Muse Glimmer 1.5 is told the schema of a `response_format` (#35795).
+  cpp-httplib 0.73.0 serves its connections through other code, where our fix for a server stop that waits for a client
+  with half a request did nothing any more; `patches/0058` moved with it. Tests: `KvShift`, `CApiSlotFiles`,
+  `CApiChatCheckpoints`, `MuseResponseFormat`, the stop cases of `CApiServer`.
 - **llama.cpp b13762** (from b13761, one upstream commit; the patch series applies unchanged). MiniCPM-o 5.5 (text and
   pictures, #35686): its projector loads like MiniCPM-V 4.7's, with nothing to set on the Java side. llama.cpp's
   converter leaves out the model's hearing and speech. Tests: `CApiMiniCpmVision`, over a projector the test generator

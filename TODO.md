@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13762-b13791 bump (2026-12-28)**: not measured on a GPU -- Vulkan's fusion of the ops after a matrix product
+  (#35040), its host buffers per device (#35935) and the faster delta net on Xe2 (#35987), the tuned flash attention on
+  Metal (#34978), and the 16-column flash attention kernel CUDA no longer takes on Volta (#36106), whose architecture
+  (`70`) is not in our CUDA list. cpp-httplib's keep-alive parking (on by default since 0.73.0) stays off in the server,
+  because its task queue names no thread count; once upstream turns it on, the stop cases of `CApiServer` run through it.
 - **From the b13761-b13762 bump (2026-12-28)**: the MiniCPM projectors run on generated files only, never on a real
   model, and no test compares the positions of a tiled picture (`mtmd_canvas_decoder_pos`) with MiniCPM's own code; its
   overview with two tokens on one cell (a very wide or tall picture) and a video are not reached either.

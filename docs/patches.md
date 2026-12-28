@@ -67,7 +67,7 @@ match a binary to this page.
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
-| 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
+| 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 1 |
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
@@ -2144,28 +2144,31 @@ The patch's own header, verbatim:
 cpp-httplib : the read of a request ends when the server stops
 
 The server serves a connection on a worker of its thread pool (Server::process_and_close_socket ->
-detail::process_server_socket in vendor/cpp-httplib/httplib.cpp, and process_server_socket_ssl for TLS), which
-reads the request with the server's read timeout -- llama-server's --timeout, 3600 s by default -- and
-Server::stop() closes only the listening socket, while llama-server's HTTP stop (server_http_context::join) shuts
-the thread pool down, which joins the workers. A client that connected and sent the start of a request header,
-and then nothing, held the stop of the server for the whole read timeout: measured, the worker sits in poll()
-with a timeout of 3600000 ms under read_headers(). cpp-httplib has the means to end such a read
-(Stream::set_read_interrupt: select_until then waits in slices of 100 ms and gives up once the predicate holds),
-and its client uses it for the client's own stop; the server's streams never set it.
+KeepAliveConnection::serve_on in vendor/cpp-httplib/httplib.cpp, over a SocketStream or, for TLS, an
+SSLSocketStream), which reads the request with the server's read timeout -- llama-server's --timeout, 3600 s by
+default -- and Server::stop() closes only the listening socket, while llama-server's HTTP stop
+(server_http_context::join) shuts the thread pool down, which joins the workers. A client that connected and sent
+the start of a request header, and then nothing, held the stop of the server for the whole read timeout: measured,
+the worker sits in poll() with a timeout of 3600000 ms under read_headers(). cpp-httplib has the means to end such a
+read (Stream::set_read_interrupt: select_until then waits in slices of 100 ms and gives up once the predicate
+holds), and its client uses it for the client's own stop; the server's streams never set it.
 
-process_server_socket() and process_server_socket_ssl() now set the stream's read interrupt to the listening
-socket being gone (what Server::is_stopping() reads): a read of a request ends within 100 ms of a stop, and the
-connection closes. The keep-alive parking path (KeepAliveConnection::serve_on, used with set_keep_alive_parking,
-which llama-server does not turn on) is left as it is.
+serve_on(), the one place every connection of a server is served at, plain or TLS, with keep-alive parking or
+without, now sets the stream's read interrupt to the server's stop (Server::is_stopping()): a read of a request ends
+within 100 ms of a stop, and the connection closes.
+
+Until b13762 (cpp-httplib 0.72.0) the patch sat in detail::process_server_socket() and process_server_socket_ssl().
+Since 0.73.0 (b13763) nobody calls these two: the patch still applied and did nothing.
 
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp (POSIX, each scenario in a child process with a deadline):
 CApiServer.AStopDoesNotWaitForAClientThatSentHalfAHeader (a client sends half a header, then the stop of a
 classic and of an attached server) and CApiServer.AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody
 (--ssl-key-file / --ssl-cert-file with a certificate from the openssl command, a client sends 10 of the 100 bytes
-of its body). Each waited more than 20 s without its hunk.
+of its body). Each waited more than 20 s without the patch.
 
-Drop-check on every bump: read process_server_socket() in vendor/cpp-httplib/httplib.cpp -- once a server read
-observes the stop, drop the patch.
+Drop-check on every bump: read KeepAliveConnection::serve_on() in vendor/cpp-httplib/httplib.cpp and who calls it --
+once a server read observes the stop, drop the patch; when connections are served elsewhere, move it there (it
+applies and does nothing otherwise, which only the guards see).
 ```
 
 ## 0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch
