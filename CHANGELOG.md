@@ -808,6 +808,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13760** (from b13759, one upstream commit; the patch series applies unchanged). On Blackwell GPUs the CUDA
+  module multiplies the Q4_K, Q5_K and IQ4_XS experts of a mixture of experts for a prompt batch with a kernel that loads
+  the next tile while it computes the current one (#34310, not measured here).
 - **llama.cpp b13759** (from b13753, six upstream commits; the patch series applies unchanged). The host tier of the MoE
   cache (#33248, see "Added"); `--moe-cache-fit` leaves the server's prompt cache (`setCacheRamMib`) out of the RAM it
   gives to that tier. A PLaMo 2 with F16 or quantized `ssm_out` weights answers again (#35798): the graph scales the input
