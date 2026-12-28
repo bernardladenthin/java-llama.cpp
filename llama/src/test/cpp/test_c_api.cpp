@@ -7301,8 +7301,8 @@ TEST(CApiMoeCache, TheCpuShareOfTheMoeCacheIsAcceptedAndRangeChecked) {
     // --moe-cache-cpu-share (llama.cpp b12191, ModelParameters.setMoeCacheCpuShare). Without a cache
     // the share has no effect, so the model loads and answers with it on any host -- which is what
     // shows the option reaches upstream's parser and the context parameters; a share outside 0..1 is
-    // refused by upstream, as the Java setter refuses it before. The cache itself (--moe-cache-mib)
-    // is not loaded here: it needs a GPU backend and fails the load without one.
+    // refused by upstream, as the Java setter refuses it before. The cache itself needs a device: see
+    // TheCacheAndItsHostTierAnswerAsTheExpertsInHostMemory.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-moe-cache");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"--moe-cache-cpu-share", "0.25"});
@@ -7313,6 +7313,20 @@ TEST(CApiMoeCache, TheCpuShareOfTheMoeCacheIsAcceptedAndRangeChecked) {
         EXPECT_EQ(load_tiny(path, {"--moe-cache-cpu-share", share}), nullptr) << share;
         EXPECT_NE(std::strlen(jllama_last_error()), 0u) << share;
     }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMoeCache, AHostTierWithoutACacheIsRefusedByName) {
+    // --moe-cache-host-mib (b13758, #33248, ModelParameters.setMoeCacheHostMib): the tier behind the MoE cache. A load
+    // without a cache, or a fit that picks one, is refused, and so is a negative size; a tier of 0 is none.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::llama_moe("jllama-c-api-moe-host-tier"));
+    ASSERT_FALSE(path.empty());
+    expect_load_refused(path, {"--moe-cache-host-mib", "64"},
+                        {"--moe-cache-host-mib requires --moe-cache-mib or --moe-cache-fit"}, reason_in::error);
+    expect_load_refused(path, {"--moe-cache-fit", "--moe-cache-host-mib", "-1"}, {"--moe-cache-host-mib"},
+                        reason_in::error);
+    expect_loads_and_answers(path, {"--moe-cache-host-mib", "0"});
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8404,10 +8418,7 @@ std::string with_fp8_weights(const std::string &src, const std::string &prefix, 
             copy.add(t);
             continue;
         }
-        ggml_tensor *q = copy.new_tensor(GGML_TYPE_F8_E4M3, name, {t->ne[0], t->ne[1]});
-        ggml_quantize_chunk(GGML_TYPE_F8_E4M3, static_cast<const float *>(t->data), q->data, 0, t->ne[1], t->ne[0],
-                            nullptr);
-        copy.add(q);
+        copy.add(copy.converted(t, GGML_TYPE_F8_E4M3));
         if (with_scale) {
             const std::string base = name.substr(0, name.size() - std::string("weight").size());
             ggml_tensor *sc = copy.new_tensor(GGML_TYPE_F32, base + "scale", {1});
@@ -10809,6 +10820,55 @@ TEST(CApiPlamo2, TheQuantizerKeepsTheMambaOutputProjectionInF32) {
         path, {"blk.0.ssm_in.weight", "blk.1.attn_qkv.weight", "blk.1.attn_output.weight", "blk.2.ffn_up.weight"},
         {"blk.0.ssm_out.weight", "blk.2.ssm_out.weight"});
     std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+namespace {
+// A copy of the PLaMo 2 GGUF at `src` whose Mamba input projections (ssm_in) are `factor` times as large and whose
+// Mamba output projections (ssm_out) are of type `type`.
+std::string with_mamba_projections(const std::string &src, float factor, ggml_type type) {
+    jllama_test::gguf_copy copy(src);
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
+        if (jllama_test::name_ends_with(name, ".ssm_in.weight")) {
+            float *values = static_cast<float *>(t->data);
+            std::transform(values, values + ggml_nelements(t), values, [factor](float v) { return factor * v; });
+        }
+        const bool converts = type != GGML_TYPE_F32 && jllama_test::name_ends_with(name, ".ssm_out.weight");
+        copy.add(converts ? copy.converted(t, type) : t);
+    }
+    return copy.write("jllama-c-api-plamo2-projections");
+}
+} // namespace
+
+TEST(CApiPlamo2, AMambaOutputProjectionInAShorterTypeAnswersAsInF32) {
+    // b13755 (#35798): the input of ssm_out grows past the range of a half float, in which a matmul with F16 or
+    // quantized weights takes it (Q8_0 keeps its block scales in one), and the answer was NaN. The graph divides each
+    // token by its mean magnitude, at least 1, and multiplies the product back, so a file with such weights --
+    // converted or quantized before b13752 -- answers. The input projections are drawn larger here (the mixer
+    // multiplies two of their products), and once 0, which makes that mean 0: without the bound a division by it.
+    constexpr float BEYOND_A_HALF_FLOAT = 1e4f;
+    constexpr double ROUNDING_OF_THE_WEIGHTS = 0.1;
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::plamo2("jllama-c-api-plamo2-types"));
+    ASSERT_FALSE(path.empty());
+    std::error_code ignored;
+    for (const float factor : {1.0f, BEYOND_A_HALF_FLOAT, 0.0f}) {
+        SCOPED_TRACE(factor);
+        const auto answer = [&](ggml_type type) {
+            const std::string file = with_mamba_projections(path, factor, type);
+            const json response = answer_of_file(file, {}, probe_request("Hello there, how are you", 6));
+            std::filesystem::remove(file, ignored);
+            return response;
+        };
+        const json f32 = answer(GGML_TYPE_F32);
+        ASSERT_FALSE(f32.is_null());
+        for (const ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            SCOPED_TRACE(ggml_type_name(type));
+            const json shorter = answer(type);
+            ASSERT_FALSE(shorter.is_null());
+            expect_same_greedy_answer(f32, shorter, ROUNDING_OF_THE_WEIGHTS);
+        }
+    }
     std::filesystem::remove(path, ignored);
 }
 
@@ -24392,6 +24452,130 @@ static void bf16_activations_that_cannot_be_used_leave_the_answer_as_it_is() {
 
 TEST(CApiActType, Bf16ActivationsThatCannotBeUsedLeaveTheAnswerAsItIs) {
     in_a_process_of_its_own(&bf16_activations_that_cannot_be_used_leave_the_answer_as_it_is);
+}
+
+namespace {
+
+// What a run with a MoE cache answered, and the log of the whole life of its model: the cache reports what it served
+// when it is freed.
+struct moe_cache_run {
+    json answer;
+    std::string log;
+};
+
+moe_cache_run run_with_moe_cache(const std::string &path, const std::vector<std::string> &extra) {
+    moe_cache_run run;
+    LogCapture log;
+    run.answer = answer_of_file(path, extra, probe_request("Hello there, how are you today", 12));
+    log.stop();
+    run.log = log.text();
+    return run;
+}
+
+// The number after `label` in the log, -1 when it is not there.
+long long logged_count(const std::string &log, const std::string &label) {
+    const size_t at = log.find(label);
+    return at == std::string::npos ? -1 : std::atoll(log.c_str() + at + label.size());
+}
+
+} // namespace
+
+// The MoE cache keeps the experts in use of the layers whose experts stay in host memory (--cpu-moe) on a device, and
+// the host tier of b13758 (#33248) those that were in use between it and the model file. Both need a device that is no
+// CPU, which a loopback RPC server (serving the CPU) is. The cache takes a ubatch of at most 32 tokens while it has a
+// slot for every expert they may need, two per token here; a larger one runs from host memory (on a GPU that takes the
+// ops of a host weight through the tier, which RPC does not). The experts of the fixture are six MiB, 16 of 384 KiB.
+struct moe_cache_fixture {
+    loopback_rpc_server server;
+    std::string path;
+
+    moe_cache_fixture() {
+        tiny_model_spec spec = tiny_model_spec::wide(64, "jllama-c-api-moe-cache-rpc");
+        spec.experts(8, 2);
+        spec.n_ff = 512;
+        path = write_tiny_llama_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        EXPECT_NE(server.port, 0);
+    }
+    ~moe_cache_fixture() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    // a run with the experts in host memory and `more`
+    moe_cache_run run(const std::vector<std::string> &more = {}) const {
+        std::vector<std::string> args = server.offload({"--cpu-moe", "-lv", "4"});
+        args.insert(args.end(), more.begin(), more.end());
+        const moe_cache_run done = run_with_moe_cache(path, args);
+        EXPECT_FALSE(done.answer.is_null());
+        return done;
+    }
+};
+
+// A cache of two MiB and a tier of three, so both evict: whatever is read from where, the answer is that of the
+// experts in host memory, also with half of the misses computed on the CPU.
+static void a_moe_cache_and_its_host_tier_answer_as_the_experts_in_host_memory() {
+    const moe_cache_fixture model;
+    const moe_cache_run host = model.run();
+    ASSERT_FALSE(host.answer.is_null());
+    EXPECT_EQ(host.log.find("MoE cache size"), std::string::npos) << host.log;
+    for (const char *share : {"0", "0.5"}) {
+        SCOPED_TRACE(std::string("--moe-cache-cpu-share ") + share);
+        std::vector<std::string> args = {"--moe-cache-mib", "2", "--moe-cache-cpu-share", share};
+        const moe_cache_run cache = model.run(args);
+        ASSERT_FALSE(cache.answer.is_null());
+        expect_same_greedy_answer(host.answer, cache.answer);
+        EXPECT_GT(logged_count(cache.log, "hits = "), 0) << cache.log;
+        EXPECT_EQ(cache.log.find("MoE host cache size"), std::string::npos) << cache.log;
+
+        args.insert(args.end(), {"--moe-cache-host-mib", "3"});
+        const moe_cache_run tier = model.run(args);
+        ASSERT_FALSE(tier.answer.is_null());
+        expect_same_greedy_answer(host.answer, tier.answer);
+        EXPECT_GT(logged_count(tier.log, "host hits = "), 0) << tier.log;
+        EXPECT_GT(logged_count(tier.log, "host misses = "), 0) << tier.log;
+
+        for (const moe_cache_run &run : {cache, tier}) {
+            EXPECT_EQ(run.log.find(" (0 on the CPU)") != std::string::npos, share == std::string("0")) << run.log;
+        }
+    }
+}
+
+// Each in a process of its own, so that the server's device is RPC0 whatever ran before.
+TEST(CApiMoeCache, TheCacheAndItsHostTierAnswerAsTheExpertsInHostMemory) {
+    in_a_process_of_its_own(&a_moe_cache_and_its_host_tier_answer_as_the_experts_in_host_memory);
+}
+
+// --moe-cache-fit picks a cache as large as the host experts (15 of the 16 fit: one slot is a reserve), and no host
+// tier for experts that fit in the RAM; a given tier is kept. The cache is filled when the model loads (b13563,
+// #35301), so the first request misses less than with LLAMA_MOE_CACHE_WARMUP=0, and answers the same.
+static void a_moe_cache_that_fit_picks_is_filled_when_the_model_loads() {
+    const moe_cache_fixture model;
+    const moe_cache_run host = model.run();
+    ASSERT_FALSE(host.answer.is_null());
+    const auto fitted = [&](const std::vector<std::string> &more) {
+        std::vector<std::string> args = {"--moe-cache-fit"};
+        args.insert(args.end(), more.begin(), more.end());
+        const moe_cache_run run = model.run(args);
+        if (!run.answer.is_null()) {
+            expect_same_greedy_answer(host.answer, run.answer);
+        }
+        EXPECT_NE(run.log.find("same as: --moe-cache-mib 6 "), std::string::npos) << run.log;
+        return run;
+    };
+    const moe_cache_run warm = fitted({});
+    EXPECT_EQ(logged_count(warm.log, "--moe-cache-mib 6 --moe-cache-host-mib "), 0) << warm.log;
+    EXPECT_GT(logged_count(warm.log, "warmup: populated "), 0) << warm.log;
+    const moe_cache_run given = fitted({"--moe-cache-host-mib", "3"});
+    EXPECT_EQ(logged_count(given.log, "--moe-cache-mib 6 --moe-cache-host-mib "), 3) << given.log;
+
+    const scoped_env no_warmup("LLAMA_MOE_CACHE_WARMUP", "0");
+    const moe_cache_run cold = fitted({});
+    EXPECT_EQ(cold.log.find("warmup: populated "), std::string::npos) << cold.log;
+    EXPECT_GT(logged_count(cold.log, "misses = "), logged_count(warm.log, "misses = ")) << cold.log;
+}
+
+TEST(CApiMoeCache, TheCacheFitPicksIsFilledWhenTheModelLoads) {
+    in_a_process_of_its_own(&a_moe_cache_that_fit_picks_is_filled_when_the_model_loads);
 }
 
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {

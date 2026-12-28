@@ -5758,6 +5758,12 @@ class gguf_copy : public gguf_reader {
         ggml_set_name(t, name.c_str());
         return t;
     }
+    // an F32 tensor under its name in another type
+    ggml_tensor *converted(const ggml_tensor *t, ggml_type type) {
+        ggml_tensor *q = new_tensor(type, ggml_get_name(t), {t->ne[0], t->ne[1], t->ne[2]});
+        ggml_quantize_chunk(type, static_cast<const float *>(t->data), q->data, 0, ggml_nrows(t), t->ne[0], nullptr);
+        return q;
+    }
     void add(ggml_tensor *t) { gguf_add_tensor(out, t); }
     // writes the copy under unique_gguf_path(prefix), or to path: its path, or "" when it could not be written
     std::string write(const std::string &prefix) { return write_to(unique_gguf_path(prefix)); }

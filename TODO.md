@@ -351,6 +351,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13753-b13759 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
+  configured per GPU generation (#36068), and the MoE cache's host tier with pinned memory (#33248), whose point, a
+  model larger than the RAM, no test reaches either.
 - **From the b13735-b13753 bump (2026-12-28)**: not measured on a GPU -- CUDA's SiTU and depth-mix fusions of Inkling 2 in
   BF16 (#35361; a loopback RPC server holds the answers, not the speed), the text after a picture without new
   allocations (#36083; a test counts the reservations), and SYCL's chunked gated delta net for long prompts (#35005,
@@ -706,8 +709,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
     generator (GLM-5.2 and GLM-5.4 have one since b13688).
   - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
     (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
-    missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
-    (`CApiMoeCache` holds only the refusal without one), so nothing here runs it; upstream's
+    missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). `CApiMoeCache` runs the cache over RPC,
+    whose lookups are on the host, so nothing here runs the one in the graph; upstream's
     `test-moe-cache-ops` covers the ops on a GPU. Part of "Not measured on a GPU or accelerator".
   - **The router's service socket in a `NativeServer`** (b13177, #31489): `--service-sock <path>.sock` makes an
     embedded router the user's llama.cpp service -- `service.json` (mode 0600) and `service.lock` in llama's
@@ -1095,15 +1098,12 @@ the log lock)
   predictor and text width at 512 (`KOKORO_N_HIDDEN`), 9 harmonics, an ISTFT of 20/5 and 300 samples
   per F0 step, so a random pair could not be small, and the host reads its LSTMs itself (about 120
   coupled tensors). The real pair covers the pipeline in CI.
-- **The MoE cache's warmup at load** (b13563, #35301) needs a GPU backend like the cache: a test would load a
-  mixture of experts with `-cmoe --moe-cache-mib`, require the `warmup: populated` line, and compare the hit count of
-  the first request with that of a load under `LLAMA_MOE_CACHE_WARMUP=0` (in a process of its own). No runner here
-  hosts the cache; whether the macOS Metal job does is not measured. The same for the Apple memory estimate of
-  b13583 (#34961), which decides when the cache reads the experts with direct I/O and depends on the host's memory
-  statistics (`LLAMA_MOE_CACHE_DIRECT_IO` forces either way).
-- **The MoE cache's pinned host experts and direct-I/O reads** (b13024 #33698, b13042 #33612, b13068 #33966)
-  need a GPU backend with a pinned host buffer: the cache refuses a CPU-only build ("MoE cache requires a GPU
-  backend"), and an RPC device has no host buffer type. Not measured.
+- **The MoE cache on a real GPU**: `CApiMoeCache` runs the cache, its host tier (b13758, #33248), its warmup (b13563,
+  #35301) and `--moe-cache-fit` on a loopback RPC server. What that device does not have is not reached: pinned host
+  experts (b13024 #33698, b13042 #33612, b13068 #33966; an RPC device has no host buffer type) and direct I/O (it reads
+  into such a buffer; only on macOS llama.cpp takes a CPU buffer instead), the large batches a GPU computes from host weights and which fill the tier (RPC offloads no such op),
+  the layers moved into the compute buffer (too little of it is free in a small model), the tier fit picks when the
+  experts do not fit in the RAM, and the Apple memory estimate of b13583 (#34961).
 - **Hibiki has no generator** (b12619, #32491): Kyutai's full-duplex speech translation, a Moshi
   backbone (`moshi`) with a depformer over the Mimi codes and a Mimi encoder for the audio it listens
   to, served on `NativeServer`'s `/v1/realtime` only (its pipeline refuses a text prompt and a speaker

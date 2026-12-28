@@ -10,6 +10,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setMoeCacheHostMib(int)`** (llama.cpp b13758, #33248, `--moe-cache-host-mib`, the variable
+  `LLAMA_ARG_MOE_CACHE_HOST_MIB`): a tier of host memory between the MoE expert cache on the GPU and the model files, for
+  a model whose experts do not fit in the RAM. It needs `setMoeCacheMib` or `enableMoeCacheFit`, which picks its size when
+  none is given. Tests: `CApiMoeCache`, `ModelParametersTest`.
 - **`ModelParameters.setActType(ActType)`** (llama.cpp b13733, #33975, `--act-type`, the variable
   `LLAMA_ARG_ACT_TYPE`): `ActType.BF16` computes the activations in 16-bit brain floats where the model and every device
   it runs on support it -- Llama, Qwen3.5, Qwen4 Exp and Inkling 2 with quantized, BF16 or FP8 weights, whole on the
@@ -804,11 +808,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13759** (from b13753, six upstream commits; the patch series applies unchanged). The host tier of the MoE
+  cache (#33248, see "Added"); `--moe-cache-fit` leaves the server's prompt cache (`setCacheRamMib`) out of the RAM it
+  gives to that tier. A PLaMo 2 with F16 or quantized `ssm_out` weights answers again (#35798): the graph scales the input
+  of that projection into the range of a half float, so a file quantized before b13752 need not be made again. The WebUI's
+  voice settings explain what a model needs, and dictation replaces the selected text (#36114). The CUDA
+  and ROCm modules get their matrix-vector kernels configured per GPU generation (#36068, not measured here). The
+  converter's change for pre-quantized Qwen3.5 and Qwen4 checkpoints (#36048) is in no jar.
+- **Tests:** the MoE cache runs in CI without a GPU, on a loopback RPC server: evicting, with a share of the misses on
+  the CPU, with a host tier, sized by `--moe-cache-fit`, and with and without its warmup; every answer is that of the experts in host memory.
 - **llama.cpp b13753** (from b13735, 18 upstream commits; the patch series applies unchanged). A slot's conversation goes
   to the host-memory prompt cache (`setCacheRamMib`) also when the next one shares a long system prompt with it, so two
   conversations that take turns on one slot are no longer evaluated again (#35898). `--act-type bf16` takes Inkling 2
   (#35361). The quantizer leaves PLaMo 2's `ssm_out` as it is, since a PLaMo 2 with F16 or quantized `ssm_out` weights
-  answered NaN (#36123): such a file has to be made again from an F32 or BF16 GGUF, and an F16 GGUF converted again. A
+  answered NaN (#36123; b13755 above computes them). A
   MiniMax M3.1 file that does not name its indexer layers loads (#36061), and so does a DistilBERT classifier with a ReLU
   head (#35946); one converted before does not name its activation, is scored with tanh and has to be converted again. Chat templates: `map`, `selectattr`, `sort` and `unique` take a dotted
   attribute (`function.name`, #36069), and `capitalize`, `title` (#36066) and `float` (#35831) do what jinja2 does. The text
