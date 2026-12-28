@@ -351,6 +351,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13761-b13762 bump (2026-12-28)**: the MiniCPM projectors run on generated files only, never on a real
+  model, and no test compares the positions of a tiled picture (`mtmd_canvas_decoder_pos`) with MiniCPM's own code; its
+  overview with two tokens on one cell (a very wide or tall picture) and a video are not reached either.
 - **From the b13753-b13761 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
   configured per GPU generation (#36068), CUDA's pipelined matrix kernel for Q4_K, Q5_K and IQ4_XS experts on Blackwell
   (#34310; it needs a mean of 8 tokens per expert), CUDA's few-row kernel for FP8 E4M3 experts (#35548), and the MoE

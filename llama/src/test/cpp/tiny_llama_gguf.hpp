@@ -13,6 +13,7 @@
 #include "test_temp_dir.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -596,6 +597,16 @@ struct tiny_model_spec {
         tiny_model_spec spec = qwen35(prefix, n_layer_nextn);
         spec.arch = "qwen35moe";
         spec.experts(4, 2);
+        return spec;
+    }
+
+    // The text model of MiniCPM-o 5.5 (b13762) and MiniCPM-V 4.7: a Qwen3.5 mixture of experts whose rope.section_order
+    // is zyxt, since mtmd puts the time of a tiled picture into slot z and keeps slot t for the KV cache, with the
+    // control tokens mtmd looks up for the picture and its tiles.
+    static tiny_model_spec minicpm_o55(const std::string &prefix = "jllama-minicpm-o55") {
+        tiny_model_spec spec = qwen35moe(prefix);
+        spec.special = {"<image>", "</image>", "<slice>", "</slice>"};
+        spec.extra_str = {{"rope.section_order", "zyxt"}};
         return spec;
     }
 
@@ -3717,6 +3728,82 @@ inline std::string write_tiny_pixtral_mmproj_gguf(const std::string &prefix = "j
     add("mm.1.weight", {V_EMBD, MID}, -1);
     add("mm.2.weight", {MID, N_EMBD}, -1);
     add("v.token_embd.img_break", {N_EMBD}, -1);
+    return f.write(prefix);
+}
+
+// What a MiniCPM vision projector file is written as (write_tiny_minicpm_mmproj_gguf). Files that differ in
+// projector_type or separator_factors alone hold the same random numbers.
+struct tiny_minicpm_vision {
+    // minicpmo5_5 (MiniCPM-o 5.5, b13762) and minicpmv4_7 are one graph and one layout: a tiled picture is one chunk
+    // whose separators are rows of the file. minicpmv4_6 writes no such rows, its separators are text tokens.
+    std::string projector_type = "minicpmo5_5";
+    // The converter's downsample_mode: "16x" (a token per 4 x 4 patches) or "4x" (per 2 x 2, no ViT merger).
+    bool keep_4x = false;
+    // A factor per row of v.tok_embd_sep: </image>, <slice>, </slice>, the line break.
+    std::array<float, 4> separator_factors = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+// The pictures of write_tiny_minicpm_mmproj_gguf: a tile is TINY_MINICPM_TILE pixels a side, and a picture of at most
+// that area is seen as its overview alone.
+constexpr int TINY_MINICPM_TILE = 32;
+
+// A random MiniCPM-V 4.6 / 4.7 or MiniCPM-o 5.5 vision projector (tools/mtmd/models/minicpmv.cpp,
+// mtmd_graph_minicpmv4_6) for the model above, in the layout of upstream's converter (conversion/minicpm.py) with small
+// widths: tiles of 32 x 32 pixels in 4 x 4 patches, a SigLIP encoder of two layers 16 wide with a position table of
+// 70 x 70 buckets, the ViT merger behind layer 0 (attention inside windows of 2 x 2 patches, then those four side by
+// side through an MLP), a second 2 x 2 merger into the model's N_EMBD, and the rows of the tile separators. A tile is
+// 2 x 2 tokens (4 x 4 with keep_4x). The text model is tiny_model_spec::minicpm_o55().
+inline std::string write_tiny_minicpm_mmproj_gguf(const std::string &prefix = "jllama-mmproj-minicpm",
+                                                  const tiny_minicpm_vision &vision = {}) {
+    constexpr int PATCH = 4, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, BUCKETS = 70, MERGED = 4 * V_EMBD;
+    gguf_file f("clip", 19, 4 * MIB);
+    f.str("clip.projector_type", vision.projector_type);
+    f.flag("clip.has_vision_encoder", true);
+    f.flag("clip.use_gelu", true);
+    f.u32("clip.vision.image_size", TINY_MINICPM_TILE);
+    f.u32("clip.vision.patch_size", PATCH);
+    f.u32("clip.vision.projector.scale_factor", vision.keep_4x ? 2 : 4);
+    f.u32("clip.vision.max_slice_nums", 9);
+    f.i32s("clip.vision.wa_layer_indexes", {0}); // the layer the ViT merger follows
+    clip_encoder_dims(f, "clip.vision", V_EMBD, V_FF, V_LAYER, N_EMBD, V_HEAD, NORM_EPS);
+    clip_image_mean_std(f);
+
+    // value < 0: small noise (weights, biases); otherwise every element is value (norms)
+    const auto add = f.sigma_or_adder();
+    const auto norm = [&add](const std::string &name, int width) {
+        add(name + ".weight", {width}, 1.0f);
+        add(name + ".bias", {width}, 0.0f);
+    };
+    const auto linear = [&add](const std::string &name, int in, int out) {
+        add(name + ".weight", {in, out}, -1);
+        add(name + ".bias", {out}, -1);
+    };
+    add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
+    add("v.patch_embd.bias", {V_EMBD}, -1);
+    add("v.position_embd.weight", {V_EMBD, BUCKETS * BUCKETS}, -1);
+    for (int il = 0; il < V_LAYER; ++il) {
+        add_vit_layer(add, "v.blk." + std::to_string(il) + ".", V_EMBD, V_FF);
+    }
+    norm("v.post_ln", V_EMBD);
+    norm("mm.input_norm", MERGED);
+    linear("mm.up", MERGED, V_FF);
+    linear("mm.down", V_FF, N_EMBD);
+    if (!vision.keep_4x) {
+        norm("v.vit_merger.ln1", V_EMBD);
+        for (const char *n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            linear(std::string("v.vit_merger.") + n, V_EMBD, V_EMBD);
+        }
+        norm("v.vit_merger.ds_ln", MERGED);
+        linear("v.vit_merger.ds_ffn_up", MERGED, V_FF);
+        linear("v.vit_merger.ds_ffn_down", V_FF, V_EMBD);
+    }
+    if (vision.projector_type != "minicpmv4_6") {
+        const int64_t n_separators = static_cast<int64_t>(vision.separator_factors.size());
+        float *rows = f32_data(f.noise("v.tok_embd_sep", {N_EMBD, n_separators}, 1.0f));
+        for (size_t i = 0; i < vision.separator_factors.size() * N_EMBD; ++i) {
+            rows[i] *= vision.separator_factors[i / N_EMBD];
+        }
+    }
     return f.write(prefix);
 }
 

@@ -5938,6 +5938,15 @@ std::vector<generated_projector> generated_projectors() {
          []() { return write_tiny_pixtral_mmproj_gguf("jllama-c-api-every-projector-tensor-pixtral-mmproj"); },
          {"-c", "512"},
          []() { return base64_of(bmp_solid(64, 32, {200, 40, 90})); }},
+        // four tiles in two rows, so that every row of the separators is read
+        {"minicpmo5_5",
+         []() {
+             return write_tiny_llama_gguf(
+                 tiny_model_spec::minicpm_o55("jllama-c-api-every-projector-tensor-minicpmo5_5"));
+         },
+         []() { return write_tiny_minicpm_mmproj_gguf("jllama-c-api-every-projector-tensor-minicpmo5_5-mmproj"); },
+         {"-c", "512"},
+         []() { return base64_of(bmp_solid(2 * TINY_MINICPM_TILE, 2 * TINY_MINICPM_TILE, {200, 40, 90})); }},
     };
 }
 } // namespace
@@ -6027,7 +6036,8 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
                          ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
                                            sweep_case{"qwen3a"}, sweep_case{"qwen3vl"}, sweep_case{"lfm3vl"},
-                                           sweep_case{"lfm3a"}, sweep_case{"muse_glimmer_1_5"}, sweep_case{"pixtral"}),
+                                           sweep_case{"lfm3a"}, sweep_case{"muse_glimmer_1_5"}, sweep_case{"pixtral"},
+                                           sweep_case{"minicpmo5_5"}),
                          sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
@@ -22105,6 +22115,131 @@ TEST(CApiPixtral, AnImageIsItsCellsWithABreakAfterEveryRowButTheLast) {
     EXPECT_EQ(wide[false] - wide[true], (32 + 3) - (8 + 1));
     std::error_code ec;
     std::filesystem::remove(text, ec);
+}
+
+// MiniCPM-o 5.5's vision (b13762, #35686) on the projector write_tiny_minicpm_mmproj_gguf writes: the graph and the
+// layout of MiniCPM-V 4.7 under a projector type of its own.
+namespace {
+// Runs `use` on the generated MiniCPM-o text model with a projector written as `vision` says; section_order replaces
+// the rope.section_order of the text model.
+void with_minicpm(const std::string &name, const tiny_minicpm_vision &vision,
+                  const std::function<void(jllama_model *)> &use, const std::string &section_order = "zyxt") {
+    SCOPED_TRACE(name);
+    tiny_model_spec spec = tiny_model_spec::minicpm_o55("jllama-c-api-minicpm-" + name);
+    spec.extra_str = {{"rope.section_order", section_order}};
+    const std::string text = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_minicpm_mmproj_gguf("jllama-c-api-minicpm-mmproj-" + name, vision);
+    ASSERT_FALSE(text.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_with_mmproj(text, mmproj, "512", nullptr);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    use(model);
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(text, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
+// A picture of that many tiles, which mtmd cuts into them (one tile: the overview alone).
+std::vector<uint8_t> minicpm_picture(int columns, int rows, const std::array<uint8_t, 3> &rgb = {200, 40, 90}) {
+    return bmp_solid(columns * TINY_MINICPM_TILE, rows * TINY_MINICPM_TILE, rgb);
+}
+
+tiny_minicpm_vision minicpm_of(const std::string &projector_type, bool keep_4x = false) {
+    tiny_minicpm_vision vision;
+    vision.projector_type = projector_type;
+    vision.keep_4x = keep_4x;
+    return vision;
+}
+} // namespace
+
+TEST(CApiMiniCpmVision, APictureIsItsOverviewItsTilesAndTheirSeparators) {
+    // A picture of one tile is its overview and </image>. A larger one adds the tiles row by row: </image><slice>
+    // behind the overview, </slice><slice> between two tiles, a line break more at the end of a row, </slice> at the
+    // end. The overview of a 2 x 1 picture is 48 x 16 pixels, as many tokens as its cells of 16 x 16. MiniCPM-V 4.6
+    // sends the same separators as text tokens, so it counts the same; downsample_mode 4x has four tokens per cell.
+    constexpr int TILE_CELLS = 4, WIDE_OVERVIEW_CELLS = 3;
+    for (const tiny_minicpm_vision &vision : {minicpm_of("minicpmo5_5"), minicpm_of("minicpmv4_7"),
+                                              minicpm_of("minicpmv4_6"), minicpm_of("minicpmo5_5", true)}) {
+        const int per_cell = vision.keep_4x ? 4 : 1;
+        with_minicpm(vision.projector_type + (vision.keep_4x ? "-4x" : ""), vision, [&](jllama_model *model) {
+            const auto tokens = [&](int columns, int rows) {
+                return tokens_evaluated(model, media_prompt_request(model, minicpm_picture(columns, rows)));
+            };
+            const int one = tokens(1, 1) - (TILE_CELLS * per_cell + 1);
+            EXPECT_EQ(tokens(2, 1) - one, (WIDE_OVERVIEW_CELLS + 2 * TILE_CELLS) * per_cell + 2 + 2 + 1);
+            EXPECT_EQ(tokens(2, 2) - one, 5 * TILE_CELLS * per_cell + 2 + 2 + 3 + 2 + 1);
+            EXPECT_NE(first_step_of_media(model, minicpm_picture(2, 2, {255, 0, 0})).dump(),
+                      first_step_of_media(model, minicpm_picture(2, 2, {0, 0, 255})).dump());
+        });
+    }
+}
+
+TEST(CApiMiniCpmVision, MiniCpmO55SeesWhatMiniCpmV47Sees) {
+    // One graph, one canvas: the same weights under either projector type give the same answer, bit for bit, to a
+    // picture of one tile and to a tiled one.
+    std::vector<std::string> answers;
+    for (const char *type : {"minicpmo5_5", "minicpmv4_7"}) {
+        with_minicpm(std::string("same-") + type, minicpm_of(type), [&](jllama_model *model) {
+            answers.push_back(first_step_of_media(model, minicpm_picture(1, 1)).dump() +
+                              first_step_of_media(model, minicpm_picture(2, 2)).dump());
+        });
+    }
+    ASSERT_EQ(answers.size(), 2u);
+    EXPECT_EQ(answers[0], answers[1]);
+}
+
+TEST(CApiMiniCpmVision, EverySeparatorIsTheRowTheConverterWritesForIt) {
+    // v.tok_embd_sep holds the rows of </image>, <slice>, </slice> and the line break, in this order. A picture of one
+    // tile has the first alone, one row of tiles the first three, two rows of tiles all of them: a changed row changes
+    // the answers of exactly the pictures that have its separator.
+    struct seen {
+        std::string one, row, grid;
+    };
+    const auto look = [](const std::string &name, const tiny_minicpm_vision &vision) {
+        seen s;
+        with_minicpm(name, vision, [&](jllama_model *model) {
+            s.one = first_step_of_media(model, minicpm_picture(1, 1)).dump();
+            s.row = first_step_of_media(model, minicpm_picture(2, 1)).dump();
+            s.grid = first_step_of_media(model, minicpm_picture(2, 2)).dump();
+        });
+        return s;
+    };
+    const seen reference = look("separators", {});
+    const std::array<const char *, 4> names = {"image end", "slice", "slice end", "line break"};
+    for (size_t separator = 0; separator < names.size(); ++separator) {
+        SCOPED_TRACE(names[separator]);
+        tiny_minicpm_vision vision;
+        vision.separator_factors[separator] = -3.0f;
+        const seen changed = look("separator-" + std::to_string(separator), vision);
+        EXPECT_EQ(changed.one != reference.one, separator == 0);
+        EXPECT_EQ(changed.row != reference.row, separator <= 2);
+        EXPECT_NE(changed.grid, reference.grid);
+    }
+}
+
+TEST(CApiMiniCpmVision, TheSectionOrderOfTheTextModelTurnsThePicturesPositionsOnly) {
+    // rope.section_order = zyxt, which the converter writes for this text model: the time section of the rotary
+    // embedding reads slot z, where mtmd puts the time of the canvas, instead of slot t, the KV cache's position. The
+    // order is read for the picture's rows; a text has one position in every section and answers bit for bit the same.
+    std::vector<std::string> text, picture;
+    for (const char *order : {"zyxt", "tyxz"}) {
+        with_minicpm(
+            std::string("order-") + order, {},
+            [&](jllama_model *model) {
+                json request = json::parse(GREEDY_16_REQUEST);
+                request["n_probs"] = 4;
+                Owned completion;
+                ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+                    << jllama_last_error();
+                text.push_back(json::parse(completion.str()).at("completion_probabilities").dump());
+                picture.push_back(first_step_of_media(model, minicpm_picture(2, 2)).dump());
+            },
+            order);
+    }
+    ASSERT_EQ(picture.size(), 2u);
+    EXPECT_EQ(text[0], text[1]);
+    EXPECT_NE(picture[0], picture[1]);
 }
 
 TEST(CApiMuseGlimmer, Version15And10ReadThePositionTableOfANonSquareGridOtherwise) {
