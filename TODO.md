@@ -351,6 +351,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13735-b13753 bump (2026-12-28)**: not measured on a GPU -- CUDA's SiTU and depth-mix fusions of Inkling 2 in
+  BF16 (#35361; a loopback RPC server holds the answers, not the speed), the text after a picture without new
+  allocations (#36083; a test counts the reservations), and SYCL's chunked gated delta net for long prompts (#35005,
+  `GGML_SYCL_GDN_CHUNKED`, on by default), its convolution fusion over a cached state (#35866) and its deterministic
+  oneDNN matmuls (#35259). BF16 of `inkling2-loop` is not reached by a test: no generator writes that architecture. And
+  a MiniMax M3 file with `attention.indexer.block_size` 0 ends the process at a `GGML_ASSERT` of its load, as one whose
+  indexer head count is not its key head count does when the first graph is built; `patches/0118` shows how a load refuses
+  such a file by name.
 - **From the b13723-b13735 bump (2026-12-27)**: not measured on a GPU -- BF16 activations (`ModelParameters.setActType`,
   #33975; a loopback RPC server holds the answers, not the speed or the memory), CUDA's kernels for matrices with few
   rows (#36014) and the strided batched GEMM (#35989), Vulkan's integer dot products for IQ2_XXS, IQ2_XS, IQ2_S,

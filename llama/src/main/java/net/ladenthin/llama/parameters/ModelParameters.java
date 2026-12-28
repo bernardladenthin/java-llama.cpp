@@ -988,10 +988,11 @@ public final class ModelParameters extends CliParameters {
      * {@link ActType#F32} otherwise. The load log warns when it is not used, with the reason
      * ({@code act_type = bf16 is not used, ...}); that it is used ({@code act_type = bf16}) shows from
      * {@link #setLogVerbosity(int)} 4 on. It needs a model of the Llama,
-     * Qwen3.5 or Qwen4 Exp architecture with quantized, BF16 or FP8 weights, every layer and the
+     * Qwen3.5, Qwen4 Exp or Inkling 2 architecture with quantized, BF16 or FP8 weights, every layer and the
      * output on a GPU that supports it ({@link #setGpuLayers(int)}), and the KV cache there too; it
      * is not used with {@link GpuSplitMode#TENSOR}, with the MoE cache or while a LoRA adapter is
-     * applied. The answers differ from those of {@link ActType#F32} by the rounding of the shorter
+     * applied. Inkling 2 uses it for batches of more than eight tokens only, that is for the prompt, and
+     * generates in F32, which the log does not say. The answers differ from those of {@link ActType#F32} by the rounding of the shorter
      * type.</p>
      *
      * @param type the activation data type

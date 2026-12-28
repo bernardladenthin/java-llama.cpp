@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13735](https://img.shields.io/badge/llama.cpp-%23b13735-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13735)  
+[![llama.cpp b13753](https://img.shields.io/badge/llama.cpp-%23b13753-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13753)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -1310,8 +1310,9 @@ context buffers of its own again. A model whose attention layers pick their keys
 DeepSeek-V3.2 and the other DSA models) can keep the K/V of those layers in a file mapped to host memory
 (`setKvOffloadDir`, llama.cpp's `--kv-offload-dir`, Linux and macOS only); every other model refuses the option,
 and a file system that runs full ends the process. `setActType(ActType.BF16)` (llama.cpp's `--act-type`) computes
-the activations of a Llama, Qwen3.5 or Qwen4 Exp model in BF16 where the GPU supports it, and in F32 otherwise; the
-load log then names the reason.
+the activations of a Llama, Qwen3.5, Qwen4 Exp or Inkling 2 model in BF16 where the GPU supports it, and in F32
+otherwise; the load log then names the reason. Inkling 2 uses it for batches of more than eight tokens only, that is
+for the prompt.
 
 `OpenAiCompatServer` exposes the same JSON at `GET /metrics` (behind the API key when one is
 configured), with the slot array alone at `GET /slots`; `NativeServer` serves upstream's routes

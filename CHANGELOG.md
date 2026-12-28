@@ -12,8 +12,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ### Added
 - **`ModelParameters.setActType(ActType)`** (llama.cpp b13733, #33975, `--act-type`, the variable
   `LLAMA_ARG_ACT_TYPE`): `ActType.BF16` computes the activations in 16-bit brain floats where the model and every device
-  it runs on support it -- Llama, Qwen3.5 and Qwen4 Exp with quantized, BF16 or FP8 weights, whole on the GPU, without a
-  LoRA adapter --, and in F32, the default, otherwise; the load log then names the reason. Tests: `CApiActType`,
+  it runs on support it -- Llama, Qwen3.5, Qwen4 Exp and Inkling 2 with quantized, BF16 or FP8 weights, whole on the
+  GPU, without a LoRA adapter --, and in F32, the default, otherwise; the load log then names the reason. Inkling 2 takes
+  batches of up to eight tokens in F32, so it generates in F32. Tests: `CApiActType`,
   `ActTypeTest`, `ModelParametersExtendedTest`.
 - **`LlamaModel.embedParts(String, List<TextPart>)`** and `value.TextPart`: the embeddings of several parts of one text,
   each with the whole text as its context ("late chunking"), over the `pool_groups` below. The parts are ranges of the
@@ -803,6 +804,21 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13753** (from b13735, 18 upstream commits; the patch series applies unchanged). A slot's conversation goes
+  to the host-memory prompt cache (`setCacheRamMib`) also when the next one shares a long system prompt with it, so two
+  conversations that take turns on one slot are no longer evaluated again (#35898). `--act-type bf16` takes Inkling 2
+  (#35361). The quantizer leaves PLaMo 2's `ssm_out` as it is, since a PLaMo 2 with F16 or quantized `ssm_out` weights
+  answered NaN (#36123): such a file has to be made again from an F32 or BF16 GGUF, and an F16 GGUF converted again. A
+  MiniMax M3.1 file that does not name its indexer layers loads (#36061), and so does a DistilBERT classifier with a ReLU
+  head (#35946); one converted before does not name its activation, is scored with tanh and has to be converted again. Chat templates: `map`, `selectattr`, `sort` and `unique` take a dotted
+  attribute (`function.name`, #36069), and `capitalize`, `title` (#36066) and `float` (#35831) do what jinja2 does. The text
+  after a picture on a GPU no longer allocates its buffers anew each time (#36083). In the GPU backends, none of it
+  measured here (TODO.md): CUDA's fused operations of Inkling 2 in BF16, and SYCL's gated delta net, convolution state, unary
+  operations and a deterministic oneDNN mode (`GGML_SYCL_DNN_DETERMINISTIC=1`); `GGML_SYCL_GDN_CHUNKED=0` turns the new
+  path of the gated delta net off. An invalid `GGML_SYCL_DYNAMIC_PRECISION` or `GGML_SYCL_DYNAMIC_REQUIRED_PRECISION` in
+  the environment ends the process now, where it was a warning.
+- **Tests:** the generator writes MiniMax M3 and M3.1 (`tiny_model_spec::minimax_m3`), a sparse attention over blocks of
+  positions, and what it shares with the other mixtures of experts and indexers is written once.
 - **Tests:** the generator writes Qwen3.5 as a mixture of experts (`tiny_model_spec::qwen35moe`), and the plain decoder
   and its mixture of experts have a factory each, which replaced 84 copies in the tests; the two
   writers of a LoRA adapter are one.
