@@ -808,6 +808,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13762** (from b13761, one upstream commit; the patch series applies unchanged). MiniCPM-o 5.5 (text and
+  pictures, #35686): its projector loads like MiniCPM-V 4.7's, with nothing to set on the Java side. llama.cpp's
+  converter leaves out the model's hearing and speech. Tests: `CApiMiniCpmVision`, over a projector the test generator
+  writes for MiniCPM-o 5.5 and MiniCPM-V 4.6 and 4.7, and a row of `CApiEveryProjectorTensor`.
 - **llama.cpp b13761** (from b13760, one upstream commit; the patch series applies unchanged). The CUDA module multiplies
   the FP8 E4M3 experts of a mixture of experts for small prompt batches with its kernel for few rows on GPUs from Ampere
   to Blackwell (#35548, not measured here).
