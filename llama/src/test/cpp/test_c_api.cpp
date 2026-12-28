@@ -2514,6 +2514,46 @@ TEST(CApiTemplate, SortingComparesStringsWithoutTheirCaseUnlessAskedTo) {
     EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-case", tmpl), "x|abBC|BCab|CbBa|aC|Bb|bCa|bCaB|abC|Cab");
 }
 
+TEST(CApiTemplate, AFilterTakesADottedAttributePath) {
+    // Jinja of b13751 (#36069): the attribute of map, selectattr, sort and unique may be a path, as in jinja2 --
+    // tools|map(attribute='function.name') is how a template lists its tools. Until b13750 the whole path was one key,
+    // which no object has. The expectation is what jinja2 3.1.6 renders.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}{%- if tools -%}"
+                             "|{{ tools|map(attribute='function.name')|join(',') }}"
+                             "|{{ tools|selectattr('function.name', 'equalto', 'b')|map(attribute='type')|join(',') }}"
+                             "|{{ tools|sort(attribute='function.name')|map(attribute='function.name')|join(',') }}"
+                             "|{{ (tools + tools)|unique(attribute='function.name')|list|length }}"
+                             "|{{ tools|map(attribute='function.none', default='x')|join(',') }}"
+                             "|{{ [[1, {'n': 'p'}], [2, {'n': 'q'}]]|map(attribute='1.n')|join(',') }}{%- endif -%}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-dotted", tmpl,
+                                   R"({"messages":[{"role":"user","content":"x"}],"tools":[)"
+                                   R"({"type":"function","function":{"name":"b","parameters":{"type":"object"}}},)"
+                                   R"({"type":"function","function":{"name":"a","parameters":{"type":"object"}}}]})"),
+              "x|b,a|function|a,b|2|x,x|p,q");
+}
+
+TEST(CApiTemplate, CapitalizeAndTitleTreatAConcatenatedStringAsOne) {
+    // Jinja of b13749 (#36066): a string put together from parts keeps them apart (the user's text is marked), and
+    // capitalize and title started anew in each part. The expectation is what jinja2 3.1.6 renders.
+    const std::string tmpl = "{%- for m in messages -%}{{ ('say ' ~ m.content ~ ' TO me')|capitalize }}"
+                             "|{{ ('say h' ~ m.content ~ ' TO me')|title }}{%- endfor -%}"
+                             "|{{ ('heL' ~ 'lo Wo' ~ 'rld')|capitalize }}|{{ ('' ~ 'hELLO').capitalize() }}"
+                             "|{{ ('a' ~ 'b' ~ 'c').title() }}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-capitalize", tmpl),
+              "Say x to me|Say Hx To Me|Hello world|Hello|Abc");
+}
+
+TEST(CApiTemplate, TheFloatFilterParsesAStringAsJinja2Does) {
+    // Jinja of b13747 (#35831): |float reads the whole string -- "1.5abc" was 1.5 --, no hexadecimal, a value out of
+    // range as inf or 0, and gives the default back as it is. The expectation is what jinja2 3.1.6 renders.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "|{{ '1.5abc'|float }} {{ '12abc'|float(9.5) }} {{ ' 1.5 '|float }}"
+                             "|{{ '0x10'|float(9.5) }} {{ ''|float(9.5) }}"
+                             "|{{ '1e400'|float }} {{ '-1e400'|float }} {{ '1e-400'|float(9.5) }}"
+                             "|{{ 'abc'|float('x') }} {{ 'abc'|float(9) }}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-float", tmpl), "x|0.0 9.5 1.5|9.5 9.5|inf -inf 0.0|x 9");
+}
+
 TEST(CApiTemplate, Gemma4ListsTheParametersOfAToolWithoutTheirCase) {
     // What b13670 (#35691) changes for a real model: Gemma 4's template lists a tool's parameters, and the
     // arguments of a call in the history, with dictsort. The prompt had "Zulu" before "alpha"; it is the one
@@ -4669,6 +4709,40 @@ TEST(CApiPromptCache, ASlotHoldingAShorterPrefixTakesTheLongerStateFromTheHostMe
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiPromptCache, TwoConversationsThatShareALongSystemPromptKeepTheirStates) {
+    // b13744 (#35898): the state a slot loses was saved to the host-memory cache only when the next prompt kept less
+    // than half of it, so two conversations behind one long system prompt overwrote each other. Now it is saved when
+    // the next prompt does not hold the slot's last user message and at least 256 tokens would go. One slot, two
+    // conversations in turn: the third request finds the first one's state, not the system prompt alone.
+    const std::string path = write_prompt_cache_model("jllama-c-api-prompt-cache-conversations");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "-np", "1", "-b", "512", "--cache-ram", "64"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string system = repeated(PROMPT_CACHE_TAIL, 12);
+    const auto cached = [&](const std::string &user) {
+        const json request = {{"messages", json::array({{{"role", "system"}, {"content", system}},
+                                                        {{"role", "user"}, {"content", user}}})},
+                              {"max_tokens", 1},
+                              {"temperature", 0}};
+        const json timings = chat_completion_of(model, request.dump()).at("timings");
+        return std::make_pair(timings.at("prompt_n").get<int>(), timings.at("cache_n").get<int>());
+    };
+    const std::string first = repeated("Whiskers the cat climbed the tall oak tree. ", 8);
+    const std::string second = repeated("An old boat drifts over the lake at night. ", 8);
+    const auto cold = cached(first);
+    ASSERT_EQ(cold.second, 0);
+    const auto other = cached(second);
+    EXPECT_GT(other.second, cold.first / 2) << "the system prompt is more than half of the conversation";
+    EXPECT_GT(cold.first - other.second, 256) << "more than 256 tokens of the first conversation are lost";
+    const auto again = cached(first);
+    EXPECT_LE(again.first, 2) << "the first conversation was evaluated again, cache_n " << again.second;
+    EXPECT_EQ(again.first + again.second, cold.first);
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiPromptCache, AUnifiedCacheRestoresAPromptAfterClearingTheIdleSlots) {
     // With a unified KV cache (-kvu) all slots share one pool of cells. A prompt whose state the host
     // memory cache holds could not be restored when another idle slot still held the cells it needs;
@@ -5523,6 +5597,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"qwen35moe", spec(tiny_model_spec::qwen35moe("jllama-c-api-every-tensor-qwen35moe", 1))},
         {"zaya1", spec(tiny_model_spec::zaya1("jllama-c-api-every-tensor-zaya1"))},
         {"minicpm5_moe", spec(tiny_model_spec::minicpm5_moe("jllama-c-api-every-tensor-minicpm5"))},
+        {"minimax_m3", spec(tiny_model_spec::minimax_m3("jllama-c-api-every-tensor-minimax-m3"))},
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
@@ -5764,12 +5839,12 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(sweep_case{"llama"}, sweep_case{"llama_moe"}, sweep_case{"qwen3vl"}, sweep_case{"apertus"},
                       sweep_case{"hy_v3"}, sweep_case{"cohere2"}, sweep_case{"domyn_edge"}, sweep_case{"gemma4"},
                       sweep_case{"rwkv7"}, sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
-                      sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"}, sweep_case{"ergo"},
-                      sweep_case{"olmo2"}, sweep_case{"inkling2"}, sweep_case{"deepseek2"}, sweep_case{"grovemoe"},
-                      sweep_case{"qwen1"}, sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
-                      sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"}, sweep_case{"glm_loop"},
-                      sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"}, sweep_case{"granite_moe"},
-                      sweep_case{"granite_switch"}, sweep_case{"qwen35moe"}),
+                      sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"}, sweep_case{"minimax_m3"},
+                      sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"}, sweep_case{"deepseek2"},
+                      sweep_case{"grovemoe"}, sweep_case{"qwen1"}, sweep_case{"nemochonk"}, sweep_case{"gptneox"},
+                      sweep_case{"llama4"}, sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
+                      sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"},
+                      sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"}),
     sweep_case_name);
 
 namespace {
@@ -6124,6 +6199,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::glm_loop(8, "jllama-c-api-scales-glm-loop"));
     expect_weight_scales_applied(tiny_model_spec::granite_moe("jllama-c-api-scales-granite-moe"));
     expect_weight_scales_applied(tiny_model_spec::qwen35moe("jllama-c-api-scales-qwen35moe"));
+    expect_weight_scales_applied(tiny_model_spec::minimax_m3("jllama-c-api-scales-minimax-m3"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -10444,14 +10520,14 @@ TEST(CApiGroveMoe, AGroupSizeThatDoesNotDivideTheExpertsIsRefusedAndTheProcessGo
 
 namespace {
 
-// Two requests on two slots are decoded in one batch and answer as each alone, with a KV cache per sequence (two
-// streams) and with a unified one.
-void expect_two_slots_alike_in_both_caches(const tiny_model_spec &spec) {
+// Two requests on two slots are decoded in one batch and answer as each alone, with each of `caches`: a KV cache per
+// sequence (two streams, no option) or a unified one (-kvu).
+void expect_two_slots_alike(const tiny_model_spec &spec, const std::vector<std::vector<std::string>> &caches) {
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
     const std::vector<std::string> requests = probe_requests(prompts, 4);
-    for (const std::vector<std::string> unified : {std::vector<std::string>{}, std::vector<std::string>{"-kvu"}}) {
+    for (const std::vector<std::string> &unified : caches) {
         SCOPED_TRACE(unified.empty() ? "a cache per sequence" : "a unified cache");
         std::vector<std::string> alone_args = {"-c", "128"};
         alone_args.insert(alone_args.end(), unified.begin(), unified.end());
@@ -10466,9 +10542,13 @@ void expect_two_slots_alike_in_both_caches(const tiny_model_spec &spec) {
     std::filesystem::remove(path, ignored);
 }
 
+void expect_two_slots_alike_in_both_caches(const tiny_model_spec &spec) {
+    expect_two_slots_alike(spec, {{}, {"-kvu"}});
+}
+
 // A lightning indexer scores the cached keys for every query and lets the attention see the top_k best only. Two
-// files of the same weights, the spec's top_k (4) and one that keeps every key: a prompt of at most four tokens is
-// answered the same, a longer one otherwise.
+// files of the same weights, the spec's top_k (four keys, or for MiniMax M3 two blocks of four) and one that keeps
+// everything: a prompt of two tokens is answered the same, one of 24 otherwise.
 void expect_the_indexer_keeps_the_top_k_keys(const tiny_model_spec &kept) {
     tiny_model_spec every = kept;
     every.prefix = kept.prefix + "-every-key";
@@ -10483,7 +10563,7 @@ void expect_the_indexer_keeps_the_top_k_keys(const tiny_model_spec &kept) {
         });
     };
     {
-        SCOPED_TRACE("four tokens at most: every key is kept");
+        SCOPED_TRACE("a prompt that fits top_k: every key is kept");
         EXPECT_LT(max_difference(first_step(with_indexer, "ab"), first_step(without, "ab")), 1e-4);
     }
     {
@@ -10719,6 +10799,19 @@ TEST(CApiPlamo2, TheRotationIsAsWideAsTheHeadUnlessTheFileSaysOtherwise) {
     EXPECT_GT(largest_logprob_difference(answer(4), none), 1e-3) << "rope.dimension_count is not read";
 }
 
+TEST(CApiPlamo2, TheQuantizerKeepsTheMambaOutputProjectionInF32) {
+    // b13752 (#36123): the input of ssm_out grows past the range of F16, in which a matmul with F16 or quantized
+    // weights computes, so a quantized PLaMo 2 answered NaN; llama-quant leaves it as it is. Every row of it is 32
+    // values, one Q8_0 block, so the name decides (Q8_0 before).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::plamo2("jllama-c-api-plamo2-quant"));
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(
+        path, {"blk.0.ssm_in.weight", "blk.1.attn_qkv.weight", "blk.1.attn_output.weight", "blk.2.ffn_up.weight"},
+        {"blk.0.ssm_out.weight", "blk.2.ssm_out.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 // Granite (archs "granite", "granitemoe" and "graniteswitch"): the llama decoder with four scales, its mixture of
 // experts, and Granite Switch, whose LoRA adapters a control token of the prompt turns on. That the scales and the
 // adapters compute what they should is held over llama.h in test_granite.cpp; here the server's half.
@@ -10791,6 +10884,92 @@ TEST(CApiQwen35, AMixtureOfExpertsAnswersRestoresItsSlotAndDrafts) {
     expect_rejected_mtp_drafts_leave_the_answer(
         tiny_model_spec::qwen35moe("jllama-c-api-qwen35moe-mtp", 1),
         {{"rs_replay             = true", "the target context does not replay its delta net"}});
+}
+
+// MiniMax M3 (arch "minimax-m3", tiny_model_spec::minimax_m3): an attention whose indexer ranks blocks of positions,
+// which llama.cpp computes in one way for a batch (a mask) and in another for a single token (the blocks gathered),
+// over a KV cache of its own for the indexer's keys. No model of the CI set has it.
+namespace {
+// M3.1: an indexer in every layer, the leading dense one included
+tiny_model_spec minimax_m31(const std::string &prefix) {
+    tiny_model_spec spec = tiny_model_spec::minimax_m3(prefix);
+    spec.indexer_types = {1, 1, 1};
+    return spec;
+}
+} // namespace
+
+TEST(CApiMiniMaxM3, AMiniMaxM3ModelAnswersAndRestoresItsSlot) {
+    // It answers the same over the cached prompt, and from a slot saved, erased and restored, which holds both caches.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minimax_m3("jllama-c-api-minimax-m3"));
+    ASSERT_FALSE(path.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_answers_and_restores_its_slot(
+        path, "minimax-m3", "minimax-m3", {},
+        {"minimax-m3.bin", GREEDY_16_REQUEST, {"cache_n"}, {"cache_n", "prompt_n"}, true, true, false, false}));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMiniMaxM3, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // The mask of a batch and the gathered blocks of a single token select the same positions.
+    const std::string path = write_tiny_llama_gguf(minimax_m31("jllama-c-api-minimax-m31-ubatch"));
+    ASSERT_FALSE(path.empty());
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMiniMaxM3, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // With a cache per sequence. Over a unified cache of several sequences llama.cpp leaves the indexer out and says
+    // so.
+    expect_two_slots_alike(minimax_m31("jllama-c-api-minimax-m31-slots"), {{}});
+}
+
+TEST(CApiMiniMaxM3, TheIndexerKeepsTheTopKBlocksAndEveryBlockIsTheDenseAttention) {
+    expect_the_indexer_keeps_the_top_k_keys(minimax_m31("jllama-c-api-minimax-m31-top-k"));
+    // Without flash attention llama.cpp computes the dense attention: the answer of an indexer that keeps every block.
+    tiny_model_spec every = minimax_m31("jllama-c-api-minimax-m31-every-block");
+    every.indexer_top_k = 1u << 20;
+    const std::string path = write_tiny_llama_gguf(every);
+    ASSERT_FALSE(path.empty());
+    const std::string request = probe_request("Hello there, how are you", 6);
+    expect_same_greedy_answer(answer_of_file(path, {"-fa", "on"}, request),
+                              answer_of_file(path, {"-fa", "off"}, request));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMiniMaxM3, AFileThatDoesNotNameItsIndexerLayersIsReadByItsTensors) {
+    // b13748 (#36061): a file without attention.indexer.types was read as M3, whose leading dense layers have no
+    // indexer, so an M3.1 file failed the load ("wrong number of tensors"). The tensors of the layer say it now, and
+    // both files answer as the ones with the key.
+    const std::string request = probe_request("Hello there, how are you", 6);
+    for (tiny_model_spec spec : {tiny_model_spec::minimax_m3("jllama-c-api-minimax-m3-types"),
+                                 minimax_m31("jllama-c-api-minimax-m31-types")}) {
+        SCOPED_TRACE(spec.prefix);
+        std::vector<json> answers;
+        for (const bool named : {true, false}) {
+            spec.indexer_types_key = named;
+            const std::string path = write_tiny_llama_gguf(spec);
+            ASSERT_FALSE(path.empty());
+            answers.push_back(answer_of_file(path, {}, request));
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+        ASSERT_TRUE(answers[0].contains("completion_probabilities")) << answers[0].dump();
+        ASSERT_TRUE(answers[1].contains("completion_probabilities")) << answers[1].dump();
+        EXPECT_EQ(answers[0].at("completion_probabilities"), answers[1].at("completion_probabilities"));
+    }
+}
+
+TEST(CApiMiniMaxM3, TheQuantizerKeepsTheIndexerInF32) {
+    // The indexer's projections decide which blocks a query sees; llama-quant leaves them as they are. Rows of 32
+    // values, one Q8_0 block, so the name decides.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minimax_m3("jllama-c-api-minimax-m3-quant"));
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(path, {"blk.0.attn_q.weight", "blk.1.attn_output.weight", "blk.2.ffn_up_exps.weight"},
+                       {"blk.1.indexer.q_proj.weight", "blk.1.indexer.k_proj.weight", "blk.2.indexer.q_proj.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 // GLM-5.2 (arch "glm-dsa", tiny_model_spec::glm_dsa): the latent attention of deepseek2 behind DeepSeek's sparse
@@ -22940,6 +23119,33 @@ TEST(CApiBert, ARerankerScoresEveryDocumentByItselfAndTheQuery) {
     std::filesystem::remove(encoder, ec);
 }
 
+TEST(CApiBert, ARerankerWithAReluInItsHeadScoresWithIt) {
+    // b13753 (#35946): bert.classifier.activation "relu", which the converter writes for a DistilBERT classifier,
+    // failed the load. The activation is told by what it does to the head's factors: relu(a x) = a relu(x), so a first
+    // layer four times as large next to a second one of a quarter scores the same -- the default, tanh, saturates --
+    // and relu drops the sign: with both layers negated a line, and the odd tanh, would score the same, relu does not.
+    using head = jllama_test::tiny_bert_head;
+    const auto score = [](const head &shape) {
+        const std::string path =
+            write_tiny_bert_gguf(true, 4 /* LLAMA_POOLING_TYPE_RANK */, "jllama-bert-relu", nullptr, 0, shape);
+        EXPECT_FALSE(path.empty());
+        const float value = with_loaded(path, {"--reranking"}, [](jllama_model *model) {
+            const char *documents[] = {"the cat sat on the mat"};
+            Owned response;
+            EXPECT_EQ(jllama_rerank(model, "the dog", 1, documents, &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            return response.s != nullptr ? json::parse(response.str()).at(0).at("score").get<float>() : 0.0f;
+        });
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        return value;
+    };
+    const float relu = score({"relu"});
+    EXPECT_NEAR(score({"relu", 4.0f, 0.25f}), relu, 1e-4);
+    EXPECT_GT(std::fabs(score({"", 4.0f, 0.25f}) - score({})), 1e-2) << "tanh is no relu";
+    EXPECT_GT(std::fabs(score({"relu", -1.0f, -1.0f}) - relu), 1e-2) << "the head has no activation";
+}
+
 TEST(CApiBert, ARerankerWhoseClassificationHeadIsInAShardLoadsAndScoresLikeTheWholeModel) {
     // The refusal of a model without a classification head reads the tensor lists, and since --shard
     // (b12233) the head may be in a shard: the model file alone then looks like a plain encoder. So
@@ -24011,12 +24217,55 @@ TEST(CApiGemma4, AModelWithPerLayerEmbeddingsSplitOverTwoDevicesAnswersAsOnOne) 
     in_a_process_of_its_own(&a_gemma4_with_per_layer_embeddings_split_over_two_devices_answers_as_on_one);
 }
 
+// Decoding embeddings that lie on a device (a picture's rows, for a model whose first layer is on it) can replace the
+// compute buffers reserved for the largest text batch, which the text batches after it then allocated anew. Since
+// b13745 (#36083) the next decode reserves them again. Counted in the log over a loopback RPC server, which is such a
+// device: the text after the picture, which ends the same prompt, reserves once for every picture (only the first
+// picture of a context reserved before), and a request without one not at all.
+static void the_text_after_a_picture_on_a_device_reserves_its_buffers_again() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-device-embd");
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-device-embd-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    jllama_model *model = load_tiny(path, server.offload({"--mmproj", mmproj, "--no-mmproj-offload", "-lv", "4"}));
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto reservations_of = [](const std::function<void()> &work) {
+        LogCapture capture;
+        work();
+        EXPECT_EQ(capture.stop(), JLLAMA_STATUS_OK); // flushes
+        return capture.count("sched_reserve: reserving ...");
+    };
+    const auto text = [&]() {
+        EXPECT_TRUE(completion_of(model, probe_request("Hello there, how are you", 2)).contains("content"));
+    };
+    const auto picture = [&]() {
+        const json request = {
+            {"messages", json::array({{{"role", "user"}, {"content", json::array({image_url_part()})}}})},
+            {"max_tokens", 1},
+            {"cache_prompt", false}};
+        EXPECT_TRUE(chat_completion_of(model, request.dump()).contains("choices"));
+    };
+    EXPECT_EQ(reservations_of(text), 0);
+    EXPECT_GT(reservations_of(picture), 0) << "the picture's rows were not decoded from the device";
+    EXPECT_EQ(reservations_of(picture), 1);
+    EXPECT_EQ(reservations_of(text), 0);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiVisionBatch, TheTextAfterAPictureOnADeviceReservesItsBuffersAgain) {
+    in_a_process_of_its_own(&the_text_after_a_picture_on_a_device_reserves_its_buffers_again);
+}
+
 namespace {
 
-// A copy of the generated model `spec` quantized to Q8_0 (llama_ftype 7): BF16 activations need a matmul whose
+// The generated model `source` quantized to Q8_0 (llama_ftype 7), in place of it: BF16 activations need a matmul whose
 // weights are not F32 or F16.
-std::string write_tiny_q8_0_gguf(const tiny_model_spec &spec) {
-    const std::string source = write_tiny_llama_gguf(spec);
+std::string into_q8_0(const std::string &source) {
     EXPECT_FALSE(source.empty());
     const std::string quantized = source + ".q8_0.gguf";
     EXPECT_EQ(jllama_quantize(source.c_str(), quantized.c_str(), 7, 1, false), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -24024,6 +24273,7 @@ std::string write_tiny_q8_0_gguf(const tiny_model_spec &spec) {
     std::filesystem::remove(source, ignored);
     return quantized;
 }
+std::string write_tiny_q8_0_gguf(const tiny_model_spec &spec) { return into_q8_0(write_tiny_llama_gguf(spec)); }
 
 // A LoRA adapter for write_tiny_llama_gguf()'s model.
 std::string write_tiny_adapter(const std::string &prefix) {
@@ -24056,16 +24306,23 @@ act_type_run run_with_act_type(const std::string &path, std::vector<std::string>
 // support it. A loopback RPC server (serving the CPU, whose kernels take BF16) is a device that is no CPU, so the
 // graph is the one a GPU runs. For each of the generated architectures that take it: the load says bf16 is used, the
 // probabilities are other than with F32 (the shorter type rounds), and near them -- with the prompt in one batch and a
-// token at a time, where the delta net of Qwen3.5 reads its F32 state in every ubatch.
+// token at a time, where the delta net of Qwen3.5 reads its F32 state in every ubatch. Inkling 2 (b13743,
+// #35361) computes a ubatch of at most eight tokens in F32, so with one token at a time bf16 is not used.
 static void bf16_activations_are_used_on_a_device_that_supports_them() {
     loopback_rpc_server server;
     ASSERT_NE(server.port, 0);
-    for (const tiny_model_spec &spec : {tiny_model_spec::llama("jllama-c-api-act-type-llama"),
-                                        tiny_model_spec::llama_moe("jllama-c-api-act-type-moe"),
-                                        tiny_model_spec::qwen35("jllama-c-api-act-type-qwen35"),
-                                        tiny_model_spec::qwen35moe("jllama-c-api-act-type-qwen35moe")}) {
-        SCOPED_TRACE(spec.prefix);
-        const std::string path = write_tiny_q8_0_gguf(spec);
+    const struct {
+        std::string path;
+        bool small_ubatches_in_f32;
+    } models[] = {
+        {write_tiny_q8_0_gguf(tiny_model_spec::llama("jllama-c-api-act-type-llama")), false},
+        {write_tiny_q8_0_gguf(tiny_model_spec::llama_moe("jllama-c-api-act-type-moe")), false},
+        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35("jllama-c-api-act-type-qwen35")), false},
+        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35moe("jllama-c-api-act-type-qwen35moe")), false},
+        {into_q8_0(write_tiny_inkling2_gguf("jllama-c-api-act-type-inkling2")), true},
+    };
+    for (const auto &[path, small_ubatches_in_f32] : models) {
+        SCOPED_TRACE(path);
         for (const char *ubatch : {"512", "1"}) {
             SCOPED_TRACE(std::string("-ub ") + ubatch);
             const std::vector<std::string> extra = server.offload({"-ub", ubatch});
@@ -24075,9 +24332,10 @@ static void bf16_activations_are_used_on_a_device_that_supports_them() {
             ASSERT_FALSE(bf16.answer.is_null());
             EXPECT_EQ(f32.log.find("act_type = bf16"), std::string::npos) << f32.log;
             EXPECT_NE(bf16.log.find("act_type = bf16"), std::string::npos) << bf16.log;
-            EXPECT_EQ(bf16.log.find("act_type = bf16 is not used"), std::string::npos) << bf16.log;
-            EXPECT_NE(bf16.answer.at("completion_probabilities"), f32.answer.at("completion_probabilities"))
-                << "the activations were not computed in BF16";
+            const bool in_f32 = small_ubatches_in_f32 && ubatch == std::string("1");
+            EXPECT_EQ(bf16.log.find("act_type = bf16 is not used") != std::string::npos, in_f32) << bf16.log;
+            EXPECT_EQ(bf16.answer.at("completion_probabilities") == f32.answer.at("completion_probabilities"), in_f32)
+                << (in_f32 ? "a small ubatch was not computed in F32" : "the activations were not computed in BF16");
             expect_same_greedy_answer(f32.answer, bf16.answer, 0.05);
         }
         std::error_code ignored;
@@ -29407,6 +29665,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"qwen35moe", tiny_model_spec::qwen35moe("jllama-c-api-train-qwen35moe"), "MUL_MAT_ID"},
         {"zaya1", tiny_model_spec::zaya1("jllama-c-api-train-zaya1"), "MUL_MAT_ID"},
         {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
+        // the activation of its shared expert, which the walk meets before the experts
+        {"minimax_m3", tiny_model_spec::minimax_m3("jllama-c-api-train-minimax-m3"), "SWIGLU_OAI"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},

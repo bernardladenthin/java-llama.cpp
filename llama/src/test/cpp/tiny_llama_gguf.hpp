@@ -134,6 +134,12 @@ inline std::vector<std::string> byte_tokens() {
 
 // The F32 values of a tensor the generator made.
 inline float *f32_data(ggml_tensor *t) { return static_cast<float *>(t->data); }
+inline void scale_values(ggml_tensor *t, float factor) {
+    float *data = f32_data(t);
+    for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+        data[i] *= factor;
+    }
+}
 
 // Keep the generated tokens printable ASCII (never BOS/EOS): the output rows of every other
 // byte are scaled to almost nothing, so greedy sampling over random logits lands on an ASCII
@@ -418,14 +424,20 @@ struct tiny_model_spec {
     std::vector<std::string> switch_tokens = {};
     std::vector<int32_t> switch_substitutes = {};
     int switch_rank = 4;
-    // plamo2: rope.dimension_count when above 0; the converter writes none
+    // rope.dimension_count when above 0, else head_dim (plamo2: none, as its converter writes it)
     uint32_t rope_dimension_count = 0;
     // glm-dsa and glm-loop: per trunk layer, 1 scores the keys with an indexer of its own ("full"), 0 reads the keys
-    // the last full layer kept ("shared").
+    // the last full layer kept ("shared"). minimax-m3: 1 is a sparse layer with an indexer, 0 a dense one without.
     std::vector<uint32_t> indexer_types = {};
-    // glm-dsa and glm-loop: the width of the indexer's heads. 64 is the narrowest llama.cpp runs, the size of the
+    // whether the file says so (attention.indexer.types); a MiniMax M3 file may lack the key
+    bool indexer_types_key = true;
+    // The width of the indexer's heads. For glm-dsa and glm-loop 64 is the narrowest llama.cpp runs, the size of the
     // smallest Hadamard matrix it rotates the indexer's queries and keys with; the released models have 128.
     int indexer_key_length = 64;
+    // minimax-m3: the indexer ranks blocks of indexer_block_size positions and keeps indexer_top_k of them per query,
+    // the last indexer_local_blocks always among them
+    uint32_t indexer_block_size = 4;
+    uint32_t indexer_local_blocks = 1;
     // glm-loop: the layers [loop_start, loop_end) run twice. Each pass is gated: the pass's output is its input plus
     // beta times what the pass changed, beta = sigmoid(gate . rms_norm(input) + bias), one gate and bias per pass.
     // The gates are alternating +-loop_gate_weight and draw no random numbers, so a glm-dsa of the same shape has the
@@ -434,8 +446,8 @@ struct tiny_model_spec {
     int loop_end = 0;
     float loop_gate_weight = 0.0f;
     std::vector<float> loop_gate_bias = {0.0f, 0.0f};
-    // glm-dsa, glm-loop and nemochonk: how many keys the lightning indexer keeps per query
-    // (attention.indexer.top_k). For nemochonk it engages only
+    // glm-dsa, glm-loop and nemochonk: how many keys the lightning indexer keeps per query, minimax-m3: how many
+    // blocks (attention.indexer.top_k). For nemochonk it engages only
     // where the context's cells (128 here) outnumber them, so 1 << 20 is a model whose indexer never engages.
     // router_bias_space is where the selection bias is added: to the router's logits ("logit") or to its sigmoid
     // scores ("score"). ssm_decay_min < 0 bounds the gated delta product's log decay below (ssm.decay_min).
@@ -645,6 +657,24 @@ struct tiny_model_spec {
         spec.n_layer = 3;
         spec.n_head_kv = 1; // the latent is one head (the converter writes num_key_value_heads 1)
         spec.experts(4, 2);
+        return spec;
+    }
+
+    // MiniMax M3 (arch "minimax-m3"), in the layout of upstream's converter (MiniMaxM3Model in conversion/minimax.py):
+    // two key and value heads for four query heads with a norm each, of whose eight dimensions RoPE rotates four, a
+    // leading dense block, then four experts behind a sigmoid router with a selection bias, plus a shared expert. The
+    // layers with an indexer of their own (one query head per key head, one key per position) attend to indexer_top_k
+    // blocks of positions: the current one and the best of the others. In M3 the leading dense layer has none; M3.1 has
+    // one in every layer (indexer_types {1, 1, 1}). Top-2 routing.
+    static tiny_model_spec minimax_m3(const std::string &prefix = "jllama-minimax-m3") {
+        tiny_model_spec spec = of("minimax-m3", prefix);
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.experts(4, 2);
+        spec.rope_dimension_count = 4;
+        spec.indexer_types = {0, 1, 1};
+        spec.indexer_key_length = 12; // apart from a head's 8 and the 4 rotated dimensions
+        spec.indexer_top_k = 2;
         return spec;
     }
 
@@ -1517,12 +1547,6 @@ class decoder_writer {
               std::vector<float>(per_expert ? spec.n_expert : 1, spec.weight_scale));
         return t;
     }
-    static void scale_values(ggml_tensor *t, float factor) {
-        float *data = f32_data(t);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            data[i] *= factor;
-        }
-    }
 
     // the blocks the architectures share
     void qkv(const std::string &p, int head_dim) {
@@ -1544,6 +1568,13 @@ class decoder_writer {
         fixed("rope_freqs.weight", {spec.head_dim / 2}, freqs);
     }
     void qk_norms(const std::string &p, int width) { f.qk_norms(p, width); }
+    // An attention's value and output matrices, already added, drawn larger than the other matrices: at 0.1 the answer
+    // hardly depends on which keys the attention sees, and neither an indexer's choice nor a window would show.
+    void amplify_attention(const std::string &value, const std::string &output) {
+        for (const std::string &name : {value, output}) {
+            scale_values(tensor(name), 5.0f);
+        }
+    }
     // an MTP block's projection, which joins a token embedding with the trunk's hidden state, and its two norms
     void nextn(const std::string &p) {
         matrix(p + "nextn.eh_proj.weight", {2 * spec.n_embd, spec.n_embd});
@@ -1590,6 +1621,17 @@ class decoder_writer {
         f.f32(f.key("expert_weights_scale"), 2.0f);
         f.flag(f.key("expert_weights_norm"), true);
     }
+    void sigmoid_router() { f.u32(f.key("expert_gating_func"), 2); }
+    // a sparse attention's indexer: its heads, their width and how much it keeps
+    void indexer_keys(int heads, int key_length) {
+        f.u32(f.key("attention.indexer.head_count"), static_cast<uint32_t>(heads));
+        f.u32(f.key("attention.indexer.key_length"), static_cast<uint32_t>(key_length));
+        f.u32(f.key("attention.indexer.top_k"), spec.indexer_top_k);
+    }
+    // which layers have an indexer; the converters write booleans, which the loader reads into the same array
+    void indexer_types() {
+        f.flags(f.key("attention.indexer.types"), {spec.indexer_types.begin(), spec.indexer_types.end()});
+    }
 
   private:
     // the tensors are written from one context: 64 MB holds every small model, and a wide one gets twice its
@@ -1613,7 +1655,7 @@ class decoder_writer {
         f.f32(f.key(spec.rms_eps_under_layer_norm_key ? "attention.layer_norm_epsilon"
                                                       : "attention.layer_norm_rms_epsilon"),
               NORM_EPS);
-        f.u32(f.key("rope.dimension_count"), spec.head_dim);
+        f.u32(f.key("rope.dimension_count"), spec.rope_dimension_count > 0 ? spec.rope_dimension_count : spec.head_dim);
         for (const auto &kv : spec.extra_f32) {
             f.f32(f.key(kv.first), kv.second);
         }
@@ -1879,27 +1921,63 @@ class cohere2_writer : public decoder_writer {
     bool has_ffn_norm() const override { return false; }
 };
 
-// MiniCPM5 MoE: the attention output gated by sigmoid(attn_gate x) before the output projection, a leading dense
-// block, then experts behind a sigmoid router with a selection bias and one shared expert.
-class minicpm5_moe_writer : public decoder_writer {
+// Leading dense blocks, then experts behind a router with a selection bias and one shared expert.
+class shared_expert_moe_writer : public decoder_writer {
   public:
     using decoder_writer::decoder_writer;
 
   protected:
     void arch_keys() override {
-        f.u32(f.key("leading_dense_block_count"), 1);
+        f.u32(f.key("leading_dense_block_count"), static_cast<uint32_t>(spec.n_dense_lead));
         expert_ff_length();
         f.u32(f.key("expert_shared_count"), 1);
         normalized_expert_weights();
     }
-    void after_attention(const std::string &p) override {
-        matrix(p + "attn_gate.weight", {spec.n_embd, spec.n_head * spec.head_dim});
-    }
-    bool moe_layer(int il) const override { return il != 0; }
+    bool moe_layer(int il) const override { return il >= spec.n_dense_lead; }
     void moe(const std::string &p) override {
         decoder_writer::moe(p);
         selection_bias(p, spec.n_expert);
         shared_expert(p);
+    }
+};
+
+// MiniCPM5 MoE: the attention output gated by sigmoid(attn_gate x) before the output projection.
+class minicpm5_moe_writer : public shared_expert_moe_writer {
+  public:
+    using shared_expert_moe_writer::shared_expert_moe_writer;
+
+  protected:
+    void after_attention(const std::string &p) override {
+        matrix(p + "attn_gate.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+    }
+};
+
+// MiniMax M3: a norm on the query and key heads, and an indexer in the layers with a sparse attention.
+class minimax_m3_writer : public shared_expert_moe_writer {
+  public:
+    using shared_expert_moe_writer::shared_expert_moe_writer;
+
+  protected:
+    void arch_keys() override {
+        shared_expert_moe_writer::arch_keys();
+        sigmoid_router();
+        indexer_keys(spec.n_head_kv, spec.indexer_key_length);
+        f.u32(f.key("attention.indexer.block_size"), spec.indexer_block_size);
+        f.u32(f.key("attention.indexer.local_blocks"), spec.indexer_local_blocks);
+        if (spec.indexer_types_key) {
+            indexer_types();
+        }
+    }
+    void before_attention(const std::string &p) override { qk_norms(p, spec.head_dim); }
+    void layer(int il, const std::string &p) override {
+        shared_expert_moe_writer::layer(il, p);
+        amplify_attention(p + "attn_v.weight", p + "attn_output.weight");
+        if (spec.indexer_types[il] != 0) {
+            random(p + "indexer.q_proj.weight", {spec.n_embd, spec.n_head_kv * spec.indexer_key_length}, 0.5f);
+            random(p + "indexer.k_proj.weight", {spec.n_embd, spec.indexer_key_length}, 0.5f);
+            ones(p + "indexer.q_norm.weight", spec.indexer_key_length);
+            ones(p + "indexer.k_norm.weight", spec.indexer_key_length);
+        }
     }
 };
 
@@ -2358,7 +2436,7 @@ class deepseek2_writer : public decoder_writer {
         expert_ff_length();
         f.u32(f.key("expert_shared_count"), 1);
         normalized_expert_weights();
-        f.u32(f.key("expert_gating_func"), 2); // sigmoid, as DeepSeek V3 and Kimi K2
+        sigmoid_router(); // as DeepSeek V3 and Kimi K2
     }
     void layer(int il, const std::string &p) override {
         const int n_rope = spec.head_dim;
@@ -2395,19 +2473,13 @@ class glm_dsa_writer : public deepseek2_writer {
     // exactly 0, and which of the tied keys the top_k kept depended on their cells, so the second sequence of a
     // unified cache was answered otherwise than alone
     static constexpr int IDX_HEADS = 16;
-    // the latent attention drawn larger than the other matrices, as for NemoChonk: at 0.1 the answer hardly depends
-    // on which keys the attention sees, and neither the indexer's choice nor the loop's window would show
-    static constexpr float ATTENTION = 5.0f;
 
     bool loop() const { return spec.loop_end > 0; }
 
     void arch_keys() override {
         deepseek2_writer::arch_keys();
-        f.u32(f.key("attention.indexer.head_count"), IDX_HEADS);
-        f.u32(f.key("attention.indexer.key_length"), static_cast<uint32_t>(spec.indexer_key_length));
-        f.u32(f.key("attention.indexer.top_k"), spec.indexer_top_k);
-        // the converter writes booleans, which the loader reads into the same array
-        f.flags(f.key("attention.indexer.types"), {spec.indexer_types.begin(), spec.indexer_types.end()});
+        indexer_keys(IDX_HEADS, spec.indexer_key_length);
+        indexer_types();
         if (loop()) {
             f.u32(f.key("loop.start"), static_cast<uint32_t>(spec.loop_start));
             f.u32(f.key("loop.end"), static_cast<uint32_t>(spec.loop_end));
@@ -2433,8 +2505,7 @@ class glm_dsa_writer : public deepseek2_writer {
             ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
         }
         deepseek2_writer::layer(il, p);
-        scale_values(tensor(p + "attn_v_b.weight"), ATTENTION);
-        scale_values(tensor(p + "attn_output.weight"), ATTENTION);
+        amplify_attention(p + "attn_v_b.weight", p + "attn_output.weight");
         if (trunk && spec.indexer_types[il] != 0) {
             ones(p + "indexer.k_norm.weight", spec.indexer_key_length);
             ones(p + "indexer.k_norm.bias", spec.indexer_key_length);
@@ -2557,9 +2628,8 @@ class plamo2_writer : public decoder_writer {
     static bool recurrent(int il) { return il % 2 == 0; }
 
     void arch_keys() override {
-        gguf_remove_key(f.g, f.key("rope.dimension_count").c_str());
-        if (spec.rope_dimension_count > 0) {
-            f.u32(f.key("rope.dimension_count"), spec.rope_dimension_count);
+        if (spec.rope_dimension_count == 0) {
+            gguf_remove_key(f.g, f.key("rope.dimension_count").c_str());
         }
         std::vector<uint32_t> heads, heads_kv;
         for (int il = 0; il < n_layer_all; ++il) {
@@ -2853,9 +2923,7 @@ class nemochonk_writer : public decoder_writer {
         f.u32s(f.key("feed_forward_length"), ff);
         f.u32s(f.key("expert_feed_forward_length"), ff_exp);
         f.layer_norm_epsilon(); // the indexer's LayerNorms
-        f.u32(f.key("attention.indexer.head_count"), IDX_HEADS);
-        f.u32(f.key("attention.indexer.key_length"), IDX_DIM);
-        f.u32(f.key("attention.indexer.top_k"), spec.indexer_top_k);
+        indexer_keys(IDX_HEADS, IDX_DIM);
         f.u32(f.key("ssm.conv_kernel"), CONV);
         f.u32(f.key("ssm.state_size"), STATE);
         f.u32(f.key("ssm.group_count"), GROUPS);
@@ -2868,7 +2936,7 @@ class nemochonk_writer : public decoder_writer {
         f.u32(f.key("moe_latent_size"), LATENT);
         f.u32(f.key("expert_shared_count"), 1);
         normalized_expert_weights();
-        f.u32(f.key("expert_gating_func"), 2); // sigmoid
+        sigmoid_router();
         f.str(f.key("router_bias_space"), spec.router_bias_space);
     }
     bool has_output_norm() const override { return !spec.mtp_only; } // an MTP sidecar has no output norm of the trunk
@@ -2960,6 +3028,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"qwen3vl", &make_writer<qwen3vl_writer>},
         {"cohere2", &make_writer<cohere2_writer>},
         {"minicpm5_moe", &make_writer<minicpm5_moe_writer>},
+        {"minimax-m3", &make_writer<minimax_m3_writer>},
         {"apertus", &make_writer<apertus_writer>},
         {"llama4", &make_writer<llama4_writer>},
         {"granite", &make_writer<granite_writer>},
@@ -3326,6 +3395,15 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
     return f.write(prefix);
 }
 
+// The classification head beyond its random weights: the activation between its two layers when not empty
+// (bert.classifier.activation, by its transformers name; llama.cpp's default is tanh), and two factors on the weights
+// and the bias of its first layer and on the weights of its second.
+struct tiny_bert_head {
+    std::string activation = {};
+    float first_factor = 1.0f;
+    float second_factor = 1.0f;
+};
+
 // A random BERT: an encoder with learned positions, a WordPiece vocabulary of a few words and,
 // with classifier, the pooler and a one-label classification head, which is what makes a model a
 // reranker (--reranking, pooling type rank). The second architecture next to the llama decoder: it
@@ -3340,7 +3418,7 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
 // other weights are those of the same call without it.
 inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_type = 2,
                                         const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr,
-                                        int dense_out = 0) {
+                                        int dense_out = 0, const tiny_bert_head &head = {}) {
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
     gguf_file f("bert", 1234, 8 * MIB);
     f.decoder_dims(B_CTX, B_EMBD, B_LAYER, B_FF, B_HEAD);
@@ -3351,6 +3429,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     }
     if (dense_out > 0) {
         f.u32(f.key("embedding_length_out"), static_cast<uint32_t>(dense_out));
+    }
+    if (!head.activation.empty()) {
+        f.str(f.key("classifier.activation"), head.activation);
     }
 
     // WordPiece as the converter stores it: a word start carries U+2581, a continuation nothing
@@ -3381,7 +3462,7 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
 
     gguf_context *shard = shard_path != nullptr ? gguf_init_empty() : nullptr;
     // a LayerNorm's or a matrix's bias: noise, unlike the ones random() makes of a 1-D tensor
-    const auto bias = [&](const std::string &name, int64_t n) { f.noise(name, {n}, 0.02f); };
+    const auto bias = [&](const std::string &name, int64_t n) { return f.noise(name, {n}, 0.02f); };
     f.random("token_embd.weight", {B_EMBD, n_vocab});
     f.random("token_types.weight", {B_EMBD, 2});
     f.random("position_embd.weight", {B_EMBD, B_CTX});
@@ -3406,9 +3487,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
         bias(p + "layer_output_norm.bias", B_EMBD);
     }
     if (classifier) {
-        f.random("cls.weight", {B_EMBD, B_EMBD}, 0.3f);
-        bias("cls.bias", B_EMBD);
-        f.random("cls.output.weight", {B_EMBD, 1}, 0.5f);
+        scale_values(f.random("cls.weight", {B_EMBD, B_EMBD}, 0.3f), head.first_factor);
+        scale_values(bias("cls.bias", B_EMBD), head.first_factor);
+        scale_values(f.random("cls.output.weight", {B_EMBD, 1}, 0.5f), head.second_factor);
         bias("cls.output.bias", 1);
     }
     if (dense_out > 0) {
