@@ -1,5 +1,7 @@
 mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on
 
+Upstream issue: #27693
+
 mtmd_helper_bitmap_init (tools/mtmd/mtmd-helper.cpp) decodes a WAV, MP3 or FLAC and refuses one that decodes to no
 sample at all, but takes one of a single sample, and mtmd_tokenize asserts on it
 (GGML_ASSERT(buf.size() > sizeof(float)) in tools/mtmd/mtmd.cpp): a one-sample WAV in a chat request's input_audio

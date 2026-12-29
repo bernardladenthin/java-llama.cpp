@@ -403,6 +403,8 @@ struct tiny_model_spec {
     // deepseek2: every weight of attn_q_b multiplied by this factor after its draw, which multiplies every
     // attention logit by it (the query's nope and rope parts both come out of attn_q_b, and RoPE is linear)
     float query_factor = 1.0f;
+    // bitnet: the factor of the feed-forward's gate matrices
+    float ffn_gate_factor = 1.0f;
     // deepseek2: the leading dense blocks (leading_dense_block_count); the rest are experts. n_layer makes every
     // block dense, the layout the converter writes for a DeepSeek-V2 without routed experts.
     int n_dense_lead = 1;
@@ -813,6 +815,18 @@ struct tiny_model_spec {
     // feed-forward of up and down with biases and no gate, attention and feed-forward in parallel on the same input.
     // Its activation is <arch>.hidden_activation when the file names one (extra_str), else exact GELU (b13549).
     static tiny_model_spec gptneox(const std::string &prefix = "jllama-gptneox") { return of("gptneox", prefix); }
+
+    // BitNet (arch "bitnet"): the llama decoder with a norm in front of the attention's output projection and one in
+    // front of the feed-forward's down projection, the output tied to the token embedding. Its feed-forward gate runs
+    // the activation the file names (<arch>.hidden_activation, "relu2" for Microsoft's b1.58 2B4T since b13795), or
+    // SiLU without the key.
+    static tiny_model_spec bitnet(const std::string &prefix = "jllama-bitnet", const std::string &activation = "") {
+        tiny_model_spec spec = of("bitnet", prefix);
+        if (!activation.empty()) {
+            spec.extra_str = {{"hidden_activation", activation}};
+        }
+        return spec;
+    }
 
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
@@ -2159,6 +2173,21 @@ class qwen1_writer : public decoder_writer {
     }
 };
 
+// BitNet: a norm before each projection back to the width of the model, the output tied.
+class bitnet_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    bool tied_output() const override { return true; }
+    void after_attention(const std::string &p) override { ones(p + "attn_sub_norm.weight", spec.n_embd); }
+    void feed_forward(const std::string &p) override {
+        ones(p + "ffn_sub_norm.weight", spec.n_ff);
+        decoder_writer::feed_forward(p);
+        scale_values(tensor(p + "ffn_gate.weight"), spec.ffn_gate_factor);
+    }
+};
+
 // GPT-NeoX: LayerNorms with a bias, one QKV matrix, a parallel residual and an ungated feed-forward with biases.
 class gptneox_writer : public decoder_writer {
   public:
@@ -3076,6 +3105,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"graniteswitch", &make_writer<granite_switch_writer>},
         {"qwen", &make_writer<qwen1_writer>},
         {"gptneox", &make_writer<gptneox_writer>},
+        {"bitnet", &make_writer<bitnet_writer>},
         {"olmo2", &make_writer<olmo2_writer>},
         {"gemma4", &make_writer<gemma4_writer>},
         {"domynedge", &make_writer<domyn_edge_writer>},

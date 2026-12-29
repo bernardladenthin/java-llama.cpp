@@ -1,5 +1,7 @@
 server : a slot file carries the LoRA config its state was computed with
 
+Upstream issue: #32123
+
 Since upstream #32434 (b12498) a slot's prompt carries the LoRA config its tokens were processed
 with (server_prompt::lora): launch_slot_with_task() compares a task's adapters with it, the
 host-memory prompt cache stores it with every state and skips the states of another config. A slot

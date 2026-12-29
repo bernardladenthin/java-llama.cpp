@@ -102,36 +102,62 @@ class RepositoryTest(unittest.TestCase):
 class RenderTest(unittest.TestCase):
     """docs/patches.md is generated from the patch headers; the check fails when it is stale."""
 
-    def test_describe_reads_title_prose_files_and_hunks(self):
-        text = ("ggml-cpu: fix the thing\n\nTwo paragraphs of why.\n" + MODIFY
+    def test_describe_reads_title_area_files_and_hunks(self):
+        text = ("ggml-cpu : fix the thing\n\nTwo paragraphs of why.\n" + MODIFY
                 + MODIFY.replace("a.c", "b/dir/c.h").replace("b/b/dir", "b/dir"))
         e = patches.describe(text, "0042-fix-the-thing.patch")
         self.assertEqual(e["id"], "0042")
         self.assertEqual(e["title"], "ggml-cpu: fix the thing")
-        self.assertTrue(e["prose"].startswith("ggml-cpu: fix the thing"))
+        self.assertEqual(e["area"], "ggml (tensors and backends)")
         self.assertEqual(e["files"], ["a.c", "dir/c.h"])
         self.assertEqual(e["hunks"], 2)
 
-    def test_a_patch_without_prose_is_titled_by_its_file_name(self):
-        e = patches.describe(MODIFY, "0001-no-prose.patch")
-        self.assertEqual(e["title"], "0001-no-prose.patch")
-        self.assertEqual(e["prose"], "")
+    def test_the_area_is_the_prefix_of_the_title(self):
+        for title, area in (("server: x", "Server"), ("ggml-cpu(amx): x", "ggml (tensors and backends)"),
+                            ("mtmd-helper : x", "mtmd (images, audio, video)"),
+                            ("cpp-httplib : x", "Vendored libraries"), ("vendor : x", "Vendored libraries"),
+                            ("no prefix", patches.OTHER_AREA)):
+            self.assertEqual(patches.describe(title + "\n" + MODIFY, "0001-x.patch")["area"], area, title)
 
-    def test_render_lists_every_patch_once_and_escapes_the_table(self):
+    def test_a_patch_without_prose_is_titled_by_its_file_name(self):
+        self.assertEqual(patches.describe(MODIFY, "0001-no-prose.patch")["title"], "0001-no-prose.patch")
+
+    def test_upstream_lines_and_the_other_references_are_told_apart(self):
+        text = ("server: x\n\nUpstream issue: #34297, ggml-org/llama.cpp#36027\n\nSince #31489 (b13177), and again #34297; "
+                "PR #612 is this project's, llvm/llvm-project#15736 and #157364 are not llama.cpp's.\n" + MODIFY)
+        e = patches.describe(text, "0001-x.patch")
+        self.assertEqual(e["upstream"], [34297, 36027])
+        self.assertEqual(e["related"], [31489])
+
+    def test_a_number_in_the_diff_is_no_reference(self):
+        e = patches.describe("server: x\n" + MODIFY + "+// see #12345\n", "0001-x.patch")
+        self.assertEqual(e["related"], [])
+
+    def test_render_lists_every_patch_once_in_the_table_of_its_area(self):
         import tempfile
         with tempfile.TemporaryDirectory() as root:
             d = os.path.join(root, "llama", "patches")
             os.makedirs(d)
-            with open(os.path.join(d, "0002-second.patch"), "w") as f:
-                f.write("second | with a pipe\n" + MODIFY)
-            with open(os.path.join(d, "0001-first.patch"), "w") as f:
-                f.write("first\n\n```\nfenced\n```\n" + MODIFY)
+            for name, prose in (("0003-third.patch", "server: third\n\nUpstream PR: #22393\n"),
+                                ("0002-second.patch", "common: a | b\n"), ("0001-first.patch", "server: first\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(prose + MODIFY)
             page = patches.render(root)
-        self.assertIn("**2 patches.**", page)
-        self.assertLess(page.index("## 0001-first.patch"), page.index("## 0002-second.patch"))
-        self.assertIn("| 0002 | [`0002-second.patch`](#0002-secondpatch) | second \\| with a pipe | 1 | 1 |", page)
-        self.assertNotIn("\n```\nfenced", page, "a fence inside the prose must not close the code block")
-        self.assertEqual(page.count("```text"), 2)
+        self.assertIn("**3 patches.**", page)
+        rows = ["| [0001](../llama/patches/0001-first.patch) | server: first |  |  |",
+                "| [0003](../llama/patches/0003-third.patch) | server: third | "
+                "[#22393](https://github.com/ggml-org/llama.cpp/issues/22393) |  |",
+                "| [0002](../llama/patches/0002-second.patch) | common: a \\| b |  |  |"]
+        at = [page.index(row) for row in rows]
+        self.assertEqual(at, sorted(at), "the server's table before common's, each in name order")
+        self.assertEqual(page.count("## "), 2, "an area without a patch has no table")
+
+    def test_every_patch_of_this_repository_names_its_area(self):
+        import glob
+        for path in glob.glob(os.path.join(REPO, patches.PATCH_DIR, "*.patch")):
+            with open(path, encoding="utf-8") as f:
+                e = patches.describe(f.read(), os.path.basename(path))
+            self.assertNotEqual(e["area"], patches.OTHER_AREA, f"{e['name']}: the first line is '<area>: <what it does>'")
 
     def test_doc_is_current_compares_the_committed_page_with_the_render(self):
         import tempfile

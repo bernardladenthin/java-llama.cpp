@@ -119,10 +119,16 @@ def check(root, patch_dir=PATCH_DIR):
 # --- the rendered page -----------------------------------------------------------------------------
 #
 # docs/patches.md is generated from the patch files, never written by hand: a consumer who asks
-# "what does a java-llama.cpp binary carry that upstream b<nnnn> does not" gets one page that cannot
-# drift from the patches, because `code-style` fails when the committed page differs from what
-# `check-patches.py --render` writes (TODO.md, delivery roadmap, item 1). jllama-build.txt in every
-# natives directory names the same patch ids, so the page and the artefact describe the same set.
+# "what does a java-llama.cpp binary carry that upstream b<nnnn> does not" gets one short page that
+# cannot drift from the patches, because `code-style` fails when the committed page differs from what
+# `check-patches.py --render` writes. jllama-build.txt in every natives directory names the same patch
+# ids, so the page and the artefact describe the same set.
+#
+# The page reads three things of a patch's header (the prose before the first `diff --git`):
+#   * its first line, `<area>: <what the patch does>`: the description, and the table it goes into;
+#   * a line `Upstream issue: #<n>` (or `Upstream PR:`, several numbers allowed): llama.cpp's own report
+#     of what the patch fixes, or the pull request it carries;
+#   * every other `#<n>` of llama.cpp: a change the header refers to.
 
 DOC_HEAD = """<!--
 SPDX-FileCopyrightText: 2026 Bernard Ladenthin <bernard.ladenthin@gmail.com>
@@ -136,69 +142,89 @@ SPDX-License-Identifier: MIT
      the code-style job fails when this page is stale. -->
 
 Every native library this project ships is built from the pinned llama.cpp source with the patches
-below applied, in this order (`llama/cmake/apply-llama-patches.cmake`). They are the difference
-between a java-llama.cpp binary and upstream's: bug fixes upstream has not merged yet, and the
-embedding glue a JVM needs that upstream will not carry. Each is submitted upstream where it is
-upstream-shaped, and dropped here the moment upstream carries the fix (the drop-checks are in
-`CLAUDE.md`, "Local llama.cpp source patches"). Every natives jar names the ids it was built with
-in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
-match a binary to this page.
+below applied, in the order of their ids. They are the difference between a java-llama.cpp binary and
+upstream's: fixes llama.cpp does not have yet, and what a host that embeds llama.cpp in its own
+process -- here the JVM -- needs from it. A patch is dropped as soon as llama.cpp carries the fix.
+
+- **Patch** links to the patch file. Its header says what goes wrong without the patch, which test holds
+  it and when it can be dropped.
+- **Upstream** links to llama.cpp's own issue about the same problem, or to the pull request the patch
+  carries. Empty: none is known.
+- **Refers to** links to the changes in llama.cpp the header mentions, for example the one that
+  introduced the problem.
+
+Every natives jar names the ids it was built with in its `jllama-build.txt` (`patches=`), and a hash
+over the set (`patches.sha256=`).
 """
 
-FENCE = "`" * 3
+LLAMA_CPP = "ggml-org/llama.cpp"
+# The tables of the page: their heading and the areas (the title's prefix) each holds.
+AREAS = (
+    ("Server", ("server",)),
+    ("Common (arguments, sampling, chat templates, logging)", ("common",)),
+    ("llama (models, contexts, quantizer, fine-tuning)", ("llama",)),
+    ("ggml (tensors and backends)", ("ggml",)),
+    ("mtmd (images, audio, video)", ("mtmd",)),
+    ("Vendored libraries", ("vendor", "cpp")),
+)
+OTHER_AREA = "Other"
+# The title's prefix without what follows its first word: ggml of "ggml-cpu(amx): ".
+AREA = re.compile(r"^([a-z][\w.]*)[\w.-]*(?:\([^)]*\))?\s*:\s")
+UPSTREAM_LINE = re.compile(r"^Upstream (?:issue|PR)s?:(.*)$", re.MULTILINE)
+# A bare number is llama.cpp's when it has four or five digits: this project's own have three.
+REFERENCE = re.compile(r"(?<![\w/#])(?:([\w.-]+/[\w.-]+)#(\d+)|#(\d{4,5}))\b")
+
+
+def references(text):
+    """llama.cpp's issue and pull request numbers a text names, ascending, each once."""
+    found = set()
+    for repo, number, bare in REFERENCE.findall(text):
+        if bare or repo == LLAMA_CPP:
+            found.add(int(bare or number))
+    return sorted(found)
 
 
 def describe(text, name):
-    """{name, id, title, prose, files, hunks} of one patch's text: the prose before the first
-    `diff --git` (its first non-empty line is the title), the files it touches, the hunk count."""
-    prose_lines = []
+    """{name, id, title, area, files, hunks, upstream, related} of one patch's text (see above)."""
+    prose = re.split(r"^diff --git ", text, maxsplit=1, flags=re.MULTILINE)[0].strip()
     files = []
-    for line in text.split("\n"):
-        if line.startswith("diff --git "):
-            break
-        prose_lines.append(line)
-    for line in text.split("\n"):
-        if line.startswith("+++ "):
-            target = line[4:].strip()
-            if target.startswith("b/"):
-                target = target[2:]
-            if target != "/dev/null" and target not in files:
-                files.append(target)
-    prose = "\n".join(prose_lines).strip()
-    title = next((l.strip() for l in prose_lines if l.strip()), name)
+    for target in re.findall(r"^\+\+\+ (.+?)\s*$", text, re.MULTILINE):
+        target = target[2:] if target.startswith("b/") else target
+        if target != "/dev/null" and target not in files:
+            files.append(target)
+    title = re.sub(r"^(\S+) : ", r"\1: ", prose.split("\n")[0].strip()) or name
     patch_id = re.match(r"^(\d+)", name)
-    _, hunks = audit(text, name)
-    return {"name": name, "id": patch_id.group(1) if patch_id else name, "title": title, "prose": prose,
-            "files": files, "hunks": hunks}
+    area = AREA.match(title)
+    prefix = area.group(1) if area else ""
+    upstream = references("\n".join(UPSTREAM_LINE.findall(prose)))
+    return {"name": name, "id": patch_id.group(1) if patch_id else name, "title": title,
+            "area": next((heading for heading, areas in AREAS if prefix in areas), OTHER_AREA),
+            "files": files, "hunks": audit(text, name)[1], "upstream": upstream,
+            "related": [n for n in references(prose) if n not in upstream]}
+
+
+def _links(numbers):
+    """llama.cpp's numbers as links; GitHub redirects an issue's address to the pull request of that number."""
+    return " ".join(f"[#{n}](https://github.com/{LLAMA_CPP}/issues/{n})" for n in numbers)
 
 
 def render(root, patch_dir=PATCH_DIR):
-    """The Markdown of docs/patches.md for the patches of the repository, in name order."""
-    paths = sorted(glob.glob(os.path.join(root, patch_dir, "*.patch")))
+    """The Markdown of docs/patches.md for the patches of the repository: a table per area, in name order."""
     entries = []
-    for path in paths:
+    for path in sorted(glob.glob(os.path.join(root, patch_dir, "*.patch"))):
         with open(path, "rb") as f:
-            text = f.read().decode("utf-8", errors="replace")
-        entries.append(describe(text, os.path.basename(path)))
-    out = [DOC_HEAD]
-    out.append(f"**{len(entries)} patches.** Ids as `jllama-build.txt` lists them under `patches=`.\n")
-    out.append("| Id | Patch | Title | Files | Hunks |")
-    out.append("|---|---|---|---:|---:|")
-    for e in entries:
-        anchor = e["name"].lower().replace(".", "")
-        title = e["title"].replace("|", "\\|")
-        out.append(f"| {e['id']} | [`{e['name']}`](#{anchor}) | {title} | {len(e['files'])} | {e['hunks']} |")
-    out.append("")
-    for e in entries:
-        out.append(f"## {e['name']}")
-        out.append("")
-        out.append(f"**Files ({len(e['files'])}):** " + ", ".join(f"`{f}`" for f in e["files"]))
-        out.append("")
-        out.append("The patch's own header, verbatim:")
-        out.append("")
-        out.append(FENCE + "text")
-        out.append(e["prose"].replace(FENCE, "'''"))
-        out.append(FENCE)
+            entries.append(describe(f.read().decode("utf-8", errors="replace"), os.path.basename(path)))
+    link = os.path.relpath(patch_dir, os.path.dirname(DOC)).replace(os.sep, "/")
+    out = [DOC_HEAD, f"**{len(entries)} patches.**\n"]
+    for heading in [heading for heading, _ in AREAS] + [OTHER_AREA]:
+        rows = [e for e in entries if e["area"] == heading]
+        if not rows:
+            continue
+        out += [f"## {heading}", "", "| Patch | What it does | Upstream | Refers to |", "|---|---|---|---|"]
+        for e in rows:
+            title = e["title"].replace("|", "\\|")
+            out.append(f"| [{e['id']}]({link}/{e['name']}) | {title} | {_links(e['upstream'])} | "
+                       f"{_links(e['related'])} |")
         out.append("")
     return "\n".join(out)
 

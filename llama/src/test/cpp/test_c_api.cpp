@@ -3984,6 +3984,11 @@ void save_erase_restore(jllama_model *model, const std::string &file, json &save
 }
 
 // The request of the cases that answer over a cached prompt and from a restored slot: 16 greedy tokens.
+// The request of a restore_case whose candidates are compared too: greedy, the cached prompt allowed.
+std::string restorable_request(const std::string &prompt) {
+    return json{{"prompt", prompt}, {"temperature", 0}, {"n_predict", 16}, {"n_probs", 3}}.dump();
+}
+
 constexpr const char *GREEDY_16_REQUEST = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
 
 // The restore read every byte the save wrote.
@@ -5612,6 +5617,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"glm_dsa", spec(tiny_model_spec::glm_dsa("jllama-c-api-every-tensor-glm-dsa", 1))},
         {"glm_loop", spec(tiny_model_spec::glm_loop(8, "jllama-c-api-every-tensor-glm-loop"))},
         {"gptneox", spec(tiny_model_spec::gptneox("jllama-c-api-every-tensor-gptneox"))},
+        {"bitnet", spec(tiny_model_spec::bitnet("jllama-c-api-every-tensor-bitnet"))},
         {"llama4", spec(tiny_model_spec::llama4("jllama-c-api-every-tensor-llama4"))},
         {"lfm2", []() { return write_tiny_lfm2_gguf("jllama-c-api-every-tensor-lfm2"); }},
         {"quark", spec(tiny_model_spec::quark(8, "jllama-c-api-every-tensor-quark"))},
@@ -5849,7 +5855,7 @@ INSTANTIATE_TEST_SUITE_P(
                       sweep_case{"llama4"}, sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
                       sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"},
                       sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"},
-                      sweep_case{"inkling2_loop"}),
+                      sweep_case{"inkling2_loop"}, sweep_case{"bitnet"}),
     sweep_case_name);
 
 namespace {
@@ -6207,6 +6213,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::ergo(8, "jllama-c-api-scales-ergo"));
     expect_weight_scales_applied(tiny_model_spec::deepseek2("jllama-c-api-scales-deepseek2"));
     expect_weight_scales_applied(tiny_model_spec::qwen1("jllama-c-api-scales-qwen1"));
+    expect_weight_scales_applied(tiny_model_spec::bitnet("jllama-c-api-scales-bitnet"));
     // Quark (b13559): its value residual and its short convolution's projections go through build_lora_mm too
     expect_weight_scales_applied(tiny_model_spec::quark(8, "jllama-c-api-scales-quark"));
     // GLM-5.4 (b13688): the layers of the loop run twice over one set of weights and scales
@@ -11061,16 +11068,14 @@ TEST(CApiPlamo2, AMambaOutputProjectionInAShorterTypeAnswersAsInF32) {
 // adapters compute what they should is held over llama.h in test_granite.cpp; here the server's half.
 TEST(CApiGranite, EveryGraniteAnswersAndRestoresItsSlot) {
     // the prompt of Granite Switch starts with a control token, which its cached and its restored slot have to keep
-    const auto request = [](const char *prompt) {
-        return json{{"prompt", prompt}, {"temperature", 0}, {"n_predict", 16}, {"n_probs", 3}}.dump();
-    };
     const struct {
         tiny_model_spec spec;
         std::string request;
     } rows[] = {
-        {tiny_model_spec::granite("jllama-c-api-granite"), request("Hello there")},
-        {tiny_model_spec::granite_moe("jllama-c-api-granite-moe"), request("Hello there")},
-        {tiny_model_spec::granite_switch("jllama-c-api-granite-switch"), request("<|adapter_a|>Hello there")},
+        {tiny_model_spec::granite("jllama-c-api-granite"), restorable_request("Hello there")},
+        {tiny_model_spec::granite_moe("jllama-c-api-granite-moe"), restorable_request("Hello there")},
+        {tiny_model_spec::granite_switch("jllama-c-api-granite-switch"),
+         restorable_request("<|adapter_a|>Hello there")},
     };
     for (const auto &row : rows) {
         SCOPED_TRACE(row.spec.arch);
@@ -11750,6 +11755,49 @@ TEST(CApiGptNeox, TheFilesHiddenActivationIsTheFeedForwardsAndExactGeluWithoutOn
     EXPECT_NE(none.at("completion_probabilities"), tanh_gelu.at("completion_probabilities"))
         << "without the key, GPT-NeoX runs tanh GELU";
     EXPECT_GT(largest_logprob_difference(erf, relu), 1e-3) << "the file's activation is not read";
+}
+
+TEST(CApiBitNet, ABitNetModelAnswersAndRestoresItsSlot) {
+    // the sub-norms sit between the projections of the attention and of the feed-forward, which no other generated
+    // decoder has (coverage)
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::bitnet("jllama-c-api-bitnet", "relu2"));
+    ASSERT_FALSE(path.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_answers_and_restores_its_slot(path, "bitnet", "bitnet", {},
+                                                                 {"bitnet.bin",
+                                                                  restorable_request("Hello there"),
+                                                                  {"cache_n", "prompt_n"},
+                                                                  {"cache_n", "prompt_n"},
+                                                                  true,
+                                                                  true,
+                                                                  true,
+                                                                  true}));
+    expect_whole_and_token_by_token_alike(path, probe_request("Hello there", 8), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiBitNet, TheFilesHiddenActivationGatesTheFeedForwardAndSiluWithoutOne) {
+    // b13795 (#36177): Microsoft's BitNet b1.58 2B4T gates its feed-forward with a squared ReLU, which its file names
+    // ("relu2"); a file without the key, 1bitLLM's, keeps SiLU. Until b13794 every BitNet ran SiLU, whatever its file
+    // said, and "relu2" was no name llama.cpp knew. The feed-forward's sub-norm divides a factor of the whole product
+    // out again, so a ReLU, squared or not, answers the same with a gate matrix twice as large, and SiLU does not.
+    const auto answer = [](const std::string &activation, float gate_factor) {
+        tiny_model_spec spec = tiny_model_spec::bitnet("jllama-c-api-bitnet-act", activation);
+        spec.ffn_gate_factor = gate_factor;
+        return greedy_completion_of_spec(spec, {}, 8, "Hello there, how are you");
+    };
+    const json none = answer("", 1.0f);
+    const json silu = answer("silu", 1.0f);
+    const json relu = answer("relu", 1.0f);
+    const json relu2 = answer("relu2", 1.0f);
+    for (const json *j : {&none, &silu, &relu, &relu2}) {
+        ASSERT_TRUE(j->contains("completion_probabilities")) << j->dump();
+    }
+    EXPECT_EQ(none.at("completion_probabilities"), silu.at("completion_probabilities"));
+    EXPECT_GT(largest_logprob_difference(silu, relu2), 1e-3) << "the file's activation is not read";
+    EXPECT_GT(largest_logprob_difference(relu, relu2), 1e-3) << "the ReLU is not squared";
+    expect_same_greedy_answer(relu2, answer("relu2", 2.0f));
+    EXPECT_GT(largest_logprob_difference(silu, answer("silu", 2.0f)), 1e-3) << "the gate's factor changes nothing";
 }
 
 TEST(CApiLlama4, AFileWithoutSlidingWindowRotatesEveryLayerAsTheRopePatternSays) {
@@ -30262,16 +30310,50 @@ jllama_status finetune_spec(const tiny_model_spec &spec, const std::filesystem::
 }
 } // namespace
 
+namespace {
+struct refused_training {
+    const char *name;
+    tiny_model_spec spec;
+    std::string reason; // a part of the error
+};
+
+// Fine-tuning each model fails with its reason and leaves no output, and the process trains the next model.
+void expect_trainings_refused(const std::string &tag, const std::vector<refused_training> &rows) {
+    const std::filesystem::path dir = fresh_dir(tag);
+    for (const refused_training &row : rows) {
+        const auto out = dir / (std::string(row.name) + ".gguf");
+        EXPECT_EQ(finetune_spec(row.spec, out), JLLAMA_STATUS_ERROR) << row.name;
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("cannot train this model: " + row.reason), std::string::npos) << row.name << ": " << error;
+        EXPECT_FALSE(std::filesystem::exists(out)) << row.name;
+    }
+    const auto out = dir / "llama.gguf";
+    ASSERT_EQ(finetune_spec(tiny_model_spec(), out), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_GT(std::filesystem::file_size(out), 0u);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+} // namespace
+
+TEST(CApiTrainer, AModelLlamaCppCannotSaveIsRefusedBeforeItIsTrained) {
+    // llama.cpp's saver asserts on an architecture it cannot write (llama_arch_supports_save), and the trainer saves
+    // after its last epoch: a BitNet, which ggml differentiates whole, was trained and then ended the process.
+    // NemoChonk and GLM-5.4 have ops without a backward pass besides.
+    expect_trainings_refused("jllama-c-api-train-no-save",
+                             {{"bitnet", tiny_model_spec::bitnet("jllama-c-api-train-bitnet"),
+                               "llama.cpp cannot save the architecture bitnet"},
+                              {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"),
+                               "llama.cpp cannot save the architecture nemochonk"},
+                              {"glm_loop", tiny_model_spec::glm_loop(8, "jllama-c-api-train-glm-loop"),
+                               "llama.cpp cannot save the architecture glm-loop"}});
+}
+
 TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn) {
     // ggml_build_backward_expand ended the process (GGML_ABORT) on an op ggml_compute_backward has no case
     // for, so fine-tuning a mixture of experts, a recurrent model, Gemma 4 or Cohere2 ended the JVM;
     // patches/0044 refuses the model before the backward graph is built and names the op
     tiny_model_spec moe = tiny_model_spec::llama_moe("jllama-c-api-train-moe");
-    const struct {
-        const char *name;
-        tiny_model_spec spec;
-        const char *op;
-    } rows[] = {
+    std::vector<refused_training> rows = {
         {"moe", moe, "MUL_MAT_ID"},
         {"mamba", tiny_model_spec::recurrent("jllama-c-api-train-mamba"), "SSM_SCAN"},
         // its feed-forward's SwiGLU of one matrix, which the walk meets before the scan of its Mamba layers
@@ -30288,10 +30370,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
         {"llama4", tiny_model_spec::llama4("jllama-c-api-train-llama4"), "MUL_MAT_ID"},
-        // and it could not be saved either: llama.cpp asserts on saving an architecture it cannot write (TODO.md)
-        {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"), "GATED_DELTA_NET"},
         {"glm_dsa", tiny_model_spec::glm_dsa("jllama-c-api-train-glm-dsa"), "MUL_MAT_ID"},
-        {"glm_loop", tiny_model_spec::glm_loop(8, "jllama-c-api-train-glm-loop"), "MUL_MAT_ID"},
         {"granite_moe", tiny_model_spec::granite_moe("jllama-c-api-train-granite-moe"), "MUL_MAT_ID"},
         {"granite_switch", tiny_model_spec::granite_switch("jllama-c-api-train-granite-switch"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
@@ -30300,22 +30379,10 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         // its local layers' short convolution, which the walk meets before the sinks of their attention
         {"quark", tiny_model_spec::quark(8, "jllama-c-api-train-quark"), "SSM_CONV"},
     };
-    const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");
-    for (const auto &row : rows) {
-        const auto out = dir / (std::string(row.name) + ".gguf");
-        EXPECT_EQ(finetune_spec(row.spec, out), JLLAMA_STATUS_ERROR) << row.name;
-        const std::string error = jllama_last_error();
-        EXPECT_NE(error.find(std::string("cannot train this model: ggml has no backward pass for ") + row.op + " "),
-                  std::string::npos)
-            << row.name << ": " << error;
-        EXPECT_FALSE(std::filesystem::exists(out)) << row.name;
+    for (refused_training &row : rows) {
+        row.reason = "ggml has no backward pass for " + row.reason + " "; // the rows name the op
     }
-    // and the process trains the next model
-    const auto out = dir / "llama.gguf";
-    ASSERT_EQ(finetune_spec(tiny_model_spec(), out), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_GT(std::filesystem::file_size(out), 0u);
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    expect_trainings_refused("jllama-c-api-train-refused", rows);
 }
 
 TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp) {

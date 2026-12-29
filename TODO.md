@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13794-b13795 bump (2026-12-29)**: Microsoft's BitNet b1.58 2B4T runs on generated files only, never on the
+  real model, and nothing holds the ternary weights its converter writes.
+- **llama.cpp issues found while linking the patches (2026-12-29)**: #36027 also reports a JSON schema count above
+  `INT32_MAX` that wraps (`"maxLength": 4294967296` becomes 0), which `patches/0042` does not cover. The author of #36019
+  (OpenELM's fine-tuning, `patches/0049`) plans a pull request: check on the next bumps whether it lets the patch go.
 - **From the b13792-b13794 bump (2026-12-29)**: not measured on a GPU -- the 16-byte vector paths of CUDA's
   `DSV4_HC_PRE` / `DSV4_HC_POST` for prompts of 32 tokens or more (#36036; DeepSeek-V4, Qwen4 Exp). The CPU's ops are
   held by `test_dsv4_hc.cpp`.
@@ -652,11 +657,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
     unnoticed. A Windows port, with a worker that records its argv, would hold it: `/service/spawn` with a `cwd`
     `d-ä-日` and `-m modell-日.gguf` answers the model `modell-日`, and the worker gets the UTF-8 path. It needs
     AF_UNIX on the runner, which is not checked.
-  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** llama.cpp cannot save the architecture
-    (`llama_arch_supports_save` false, and `llama_model_save_to_file` asserts on it); the trainer refuses NemoChonk
-    today before its first step (`GATED_DELTA_NET` has no backward pass), but once ggml differentiates every op of its
-    graph the trainer would end the process at the save -- it should ask whether the architecture can be written
-    before it trains, which llama.h does not expose. No `CApiWeightScales` row: the generator draws the attention at
+  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** No `CApiWeightScales` row: the generator draws the attention at
     scales of its own, without the helper that writes a `<matrix>.scale`. The indexer's cache in a slot file is held
     only by the restore answering as the cached prompt, not by a revert. The generator always writes the MTP block's
     `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
@@ -1376,7 +1377,7 @@ because each is a design decision in code this project does not own. And say pla
 downstream instead (the opt-in, the non-aborting registration, the `-w` on `ggml-hip`), so a
 maintainer can see what a merged change would let this project delete.
 
-`docs/patches.md` lists the patches carried today (95 on 2026-12-18); the list below names the ones
+`docs/patches.md` lists the patches carried today, with the llama.cpp issues that report the same problem; the list below names the ones
 reviewed for submission. Each accepted upstream change deletes a patch from the
 bump checklist once the pin is bumped past it.
 

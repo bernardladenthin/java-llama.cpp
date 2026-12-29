@@ -808,6 +808,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13795** (from b13794, one upstream commit; the patch series applies unchanged). Microsoft's BitNet b1.58
+  2B4T runs with the squared ReLU of its feed-forward (#36177), which its file names; every BitNet ran SiLU before. Tests:
+  `CApiBitNet`, over a BitNet the test generator writes now.
+- **Fine-tuning a model llama.cpp cannot save is refused before the training** (BitNet, NemoChonk, GLM-5.4, Gemma 3n, ...):
+  the trainer saved after its last epoch, where llama.cpp ended the process.
+- **`docs/patches.md` is a short page:** one line per patch in a table per area, with links to the patch, to llama.cpp's
+  own issue about the problem and to the changes the patch refers to. It is still generated from the patch headers; the
+  new `AGENTS.md` holds the rule that it stays current.
 - **llama.cpp b13794** (from b13792, two upstream commits; the patch series applies unchanged). The CUDA module runs
   DeepSeek-V4's and Qwen4 Exp's residual streams faster for prompts of 32 tokens or more (#36036; not measured). llama.cpp's
   converter names the alignment of the tensors in every file of a split model (#36147). And a model whose file names an

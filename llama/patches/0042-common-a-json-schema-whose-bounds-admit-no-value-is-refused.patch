@@ -1,5 +1,7 @@
 common : a JSON schema whose bounds admit no value is refused
 
+Upstream issue: #36027
+
 The schema parser (common/json-schema.cpp) read minItems/maxItems, minLength/maxLength and an integer's
 minimum/maximum without comparing them, and json_schema_to_grammar wrote whatever they gave. A schema no
 value satisfies then went three ways, measured with a chat request on a random model at b12631:

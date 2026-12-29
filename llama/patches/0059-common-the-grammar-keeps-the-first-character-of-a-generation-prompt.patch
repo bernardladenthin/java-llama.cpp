@@ -1,5 +1,7 @@
 common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix
 
+Upstream issue: #33018
+
 common_sampler_init feeds the template's generation prompt to an output-format or tool-call grammar,
 whose root starts with that prompt, as tokens, and skips a first token whose piece starts with a space
 the prompt does not: "some tokenizers will add a space before the first special token". A
