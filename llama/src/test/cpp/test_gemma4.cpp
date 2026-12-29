@@ -150,19 +150,33 @@ TEST(Gemma4, TheThreePromptsGiveDifferentLogits) {
     EXPECT_GT(max_abs_diff(last[1], last[2]), 1e-2);
 }
 
-// b12844 (#33275): a Gemma 4 of 48 layers is the 12B model, which llama.cpp named "?B" until then; the size
-// label is what llama_model_desc() and the load log's "model type" line report (the binding exposes neither).
-TEST(Gemma4, FortyEightLayersAreThe12BModel) {
-    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::gemma4(8, "jllama-gemma4-12b");
-    spec.n_layer = 48;
+namespace {
+// What llama_model_desc() says of the model `spec` writes with `n_layer` layers, sliding-window and full-attention ones
+// in turn. The size label in it is also what the load log's "model type" line reports (the binding exposes neither).
+std::string description_with_layers(jllama_test::tiny_model_spec spec, int n_layer) {
+    spec.n_layer = n_layer;
     spec.swa_pattern.clear();
-    for (int il = 0; il < spec.n_layer; ++il) {
+    for (int il = 0; il < n_layer; ++il) {
         spec.swa_pattern.push_back(il % 2 == 0 ? 1 : 0);
     }
     const jllama_test::cpu_model m(jllama_test::write_tiny_llama_gguf(spec));
-    ASSERT_FALSE(m.path.empty());
-    ASSERT_NE(m.model, nullptr);
+    if (m.model == nullptr) {
+        return "no model";
+    }
     char desc[128] = {0};
     llama_model_desc(m.model, desc, sizeof(desc));
-    EXPECT_NE(std::string(desc).find(" 12B "), std::string::npos) << desc;
+    return desc;
+}
+} // namespace
+
+// b12844 (#33275): a Gemma 4 of 48 layers is the 12B model, which llama.cpp named "?B" until then.
+TEST(Gemma4, FortyEightLayersAreThe12BModel) {
+    const std::string desc = description_with_layers(jllama_test::tiny_model_spec::gemma4(8, "jllama-gemma4-12b"), 48);
+    EXPECT_NE(desc.find(" 12B "), std::string::npos) << desc;
+}
+
+// b13801 (#35863): a Spark-X2.5 or X2.6 of 36 layers is the 4B model, "?B" until then.
+TEST(Spark, ThirtySixLayersAreThe4BModel) {
+    const std::string desc = description_with_layers(jllama_test::tiny_model_spec::spark2_5(8, "jllama-spark-4b"), 36);
+    EXPECT_NE(desc.find(" 4B "), std::string::npos) << desc;
 }

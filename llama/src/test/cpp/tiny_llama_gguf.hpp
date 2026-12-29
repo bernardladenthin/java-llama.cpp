@@ -663,6 +663,19 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Spark-X2.5 and X2.6 (arch "spark2_5"), in the layout of upstream's converter (Spark2_5Model in
+    // conversion/spark2_5.py): one QKV matrix, sliding-window layers (0 and 2) next to a full-attention one (1), each
+    // type rotating with a base of its own (rope.freq_base_swa, rope.freq_base), a sigmoid gate per head on the
+    // attention's output and an exact GELU in the gated feed-forward. 2 kv heads.
+    static tiny_model_spec spark2_5(int window = 8, const std::string &prefix = "jllama-spark2-5") {
+        tiny_model_spec spec = of("spark2_5", prefix);
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.fused_qkv = true;
+        spec.sliding(window, {1, 0, 1});
+        return spec;
+    }
+
     // K-EXAONE (arch "exaone-moe"), in the layout of upstream's converter (ExaoneMoEModel in conversion/exaone.py):
     // sliding-window layers with RoPE (0 and 2) next to a full-attention one without positions (1), a norm on the query
     // and key heads, a leading dense block, then four experts behind a sigmoid router with a selection bias, plus a
@@ -1690,6 +1703,11 @@ class decoder_writer {
         f.i32s(f.key("rope.dimension_sections"), sections);
     }
     void sliding_window(uint32_t n_swa) { f.u32(f.key("attention.sliding_window"), n_swa); }
+    // the window and which layers have it (spec.sliding())
+    void sliding_window_layers() {
+        sliding_window(static_cast<uint32_t>(spec.n_swa));
+        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+    }
     // the expert widths and gating most mixtures of experts share
     void expert_ff_length() { f.u32(f.key("expert_feed_forward_length"), static_cast<uint32_t>(spec.n_ff)); }
     void normalized_expert_weights() {
@@ -2027,6 +2045,19 @@ class minicpm5_moe_writer : public shared_expert_moe_writer {
     }
 };
 
+// Spark-X2.5 and X2.6: each head's output multiplied by a sigmoid gate of its own before the output projection.
+class spark2_5_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    void arch_keys() override { sliding_window_layers(); }
+    void after_attention(const std::string &p) override {
+        matrix(p + "attn_gate.weight", {spec.n_embd, spec.n_head});
+        amplify_attention(p + "attn_qkv.weight", p + "attn_output.weight");
+    }
+};
+
 // K-EXAONE: a norm on the query and key heads, sliding-window layers with RoPE next to full-attention ones without
 // positions, and an MTP block with a dense feed-forward and a norm of its own.
 class exaone_moe_writer : public shared_expert_moe_writer {
@@ -2037,8 +2068,7 @@ class exaone_moe_writer : public shared_expert_moe_writer {
     void arch_keys() override {
         shared_expert_moe_writer::arch_keys();
         sigmoid_router();
-        sliding_window(static_cast<uint32_t>(spec.n_swa));
-        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        sliding_window_layers();
     }
     bool nextn_head_norm() const override { return true; }
     bool moe_layer(int il) const override { return il < spec.n_layer && shared_expert_moe_writer::moe_layer(il); }
@@ -2288,8 +2318,7 @@ class gemma4_writer : public decoder_writer {
 
   protected:
     void arch_keys() override {
-        sliding_window(static_cast<uint32_t>(spec.n_swa));
-        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        sliding_window_layers();
         f.u32(f.key("attention.shared_kv_layers"), static_cast<uint32_t>(spec.n_kv_shared));
         f.head_length(static_cast<uint32_t>(spec.head_dim_swa), "_swa");
         f.u32(f.key("rope.dimension_count_swa"), static_cast<uint32_t>(spec.head_dim_swa));
@@ -2338,9 +2367,8 @@ class domyn_edge_writer : public decoder_writer {
 
   protected:
     void arch_keys() override {
-        sliding_window(static_cast<uint32_t>(spec.n_swa));
-        // the same list for both: the sliding-window layers are the ones with RoPE
-        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        sliding_window_layers();
+        // the same list: the sliding-window layers are the ones with RoPE
         f.u32s(f.key("attention.rope_pattern"), spec.swa_pattern);
         f.head_length(static_cast<uint32_t>(spec.head_dim_swa), "_swa");
         f.u32(f.key("rope.dimension_count_swa"),
@@ -2378,8 +2406,7 @@ class quark_writer : public decoder_writer {
             kvs.push_back(static_cast<uint32_t>(kv(il)));
         }
         f.u32s(f.key("attention.head_count_kv"), kvs);
-        sliding_window(static_cast<uint32_t>(spec.n_swa));
-        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        sliding_window_layers();
         f.u32(f.key("shortconv.l_cache"), CONV);
         // required; a test that names it in extra_f32 has written it already
         const bool named =
@@ -2444,9 +2471,8 @@ class ergo_writer : public decoder_writer {
         expert_ff_length();
         f.u32(f.key("expert_shared_feed_forward_length"), static_cast<uint32_t>(spec.n_ff));
         normalized_expert_weights();
-        sliding_window(static_cast<uint32_t>(spec.n_swa));
         // the full-attention layers are the ones without RoPE (rope_pattern = the sliding-window pattern)
-        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        sliding_window_layers();
     }
     void layer(int il, const std::string &p) override {
         const int n = spec.n_embd;
@@ -3156,6 +3182,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"quark", &make_writer<quark_writer>},
         {"ergo", &make_writer<ergo_writer>},
         {"exaone-moe", &make_writer<exaone_moe_writer>},
+        {"spark2_5", &make_writer<spark2_5_writer>},
         {"grovemoe", &make_writer<grovemoe_writer>},
         {"deepseek2", &make_writer<deepseek2_writer>},
         {"glm-dsa", &make_writer<glm_dsa_writer>},
