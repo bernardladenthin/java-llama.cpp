@@ -1,0 +1,74 @@
+llama : a model with several MTP blocks is refused as a draft where llama.cpp runs one block
+
+The number of MTP blocks is the model's (<arch>.nextn_predict_layers, num_nextn_predict_layers in its config).
+The MTP graphs of sixteen architectures -- BailingMoE 3, Cohere2 MoE, DeepSeek-V2 (GLM 4.7 Flash), V3.2 and
+V4, K-EXAONE, GLM-5.2, GLM-4.5, GLM5-Next, Mellum, Nemotron-H MoE, Qwen3-Next, Qwen3.5 and its MoE, Qwen4 Exp,
+Xing 4.0 -- run one block and assert it (GGML_ASSERT(hparams.n_layer_nextn == 1)), and nothing checks the
+number before the graph is built. A file with two loads and answers, and ends the process when it is asked to
+draft (--spec-type draft-mtp, or as the draft model -md): the converter of K-EXAONE writes several blocks for a
+config with mtp_share_layers. llama_init_from_model() refuses the MTP context of such a model now, next to
+its refusal of a model without MTP layers, and names the architecture and the number; the load fails.
+HY-V3, MiMo 2 and Step 3.5 run the block that nextn_layer_offset names and are left alone, NemoChonk
+refuses the file itself.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiMtp.SeveralMtpBlocksAreRefusedByNameWhereOneIsAllLlamaCppRuns
+(generated K-EXAONE, GLM-5.2 and Qwen3.5 files with two blocks; an abort of the test process without the patch) and
+CApiMtp.TheArchitecturesOfASingleMtpBlockAreThoseWhoseGraphAssertsOne (the list between the markers has as many
+architectures as src/models/ has such assertions, so a graph upstream adds or extends is seen at the bump).
+
+Drop-check on every bump: `grep -rn "n_layer_nextn == 1" src/models/` -- once no graph asserts it, or
+llama_init_from_model() refuses such a model itself, drop the patch; when the second guard is red, bring the list
+in line with the assertions.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5451,6 +5451,34 @@
+     return result;
+ }
+ 
++// jllama: the architectures whose MTP graph runs one block and asserts it (GGML_ASSERT(hparams.n_layer_nextn == 1) in
++// src/models/); the others run the block nextn_layer_offset names, or have a check of their own
++static bool llama_mtp_runs_a_single_block(llm_arch arch) {
++    switch (arch) {
++        // jllama-single-mtp-block-begin
++        case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_COHERE2MOE:
++        case LLM_ARCH_DEEPSEEK2:
++        case LLM_ARCH_DEEPSEEK32:
++        case LLM_ARCH_DEEPSEEK4:
++        case LLM_ARCH_EXAONE_MOE:
++        case LLM_ARCH_GLM_DSA:
++        case LLM_ARCH_GLM4_MOE:
++        case LLM_ARCH_GLM5_NEXT:
++        case LLM_ARCH_MELLUM:
++        case LLM_ARCH_NEMOTRON_H_MOE:
++        case LLM_ARCH_QWEN35:
++        case LLM_ARCH_QWEN35MOE:
++        case LLM_ARCH_QWEN3NEXT:
++        case LLM_ARCH_QWEN4EXP:
++        case LLM_ARCH_XING4_0:
++        // jllama-single-mtp-block-end
++            return true;
++        default:
++            return false;
++    }
++}
++
+ llama_context * llama_init_from_model(
+                  llama_model * model,
+         llama_context_params   params) {
+@@ -5585,6 +5613,13 @@
+         return nullptr;
+     }
+ 
++    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model->hparams.n_layer_nextn > 1 &&
++        llama_mtp_runs_a_single_block(model->arch)) {
++        LLAMA_LOG_ERROR("%s: %s drafts with one MTP block, the model has %u\n", __func__, llm_arch_name(model->arch),
++                        model->hparams.n_layer_nextn);
++        return nullptr;
++    }
++
+     try {
+         auto * ctx = new llama_context(*model, params);
+         const auto & cparams = ctx->get_cparams();

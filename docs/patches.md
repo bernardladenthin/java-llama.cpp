@@ -122,6 +122,7 @@ over the set (`patches.sha256=`).
 | [0118](../llama/patches/0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-load.patch) | llama: an indexer key length that is no multiple of 64 fails the load |  |  |
 | [0120](../llama/patches/0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-load.patch) | llama: a MiniMax M3 indexer that cannot run fails the load |  |  |
 | [0121](../llama/patches/0121-llama-a-quantized-file-names-no-alignment-it-does-not-have.patch) | llama: a quantized file names no alignment it does not have |  |  |
+| [0122](../llama/patches/0122-llama-several-mtp-blocks-are-refused-where-one-is-run.patch) | llama: a model with several MTP blocks is refused as a draft where llama.cpp runs one block |  |  |
 
 ## ggml (tensors and backends)
 
@@ -129,7 +130,6 @@ over the set (`patches.sha256=`).
 |---|---|---|---|
 | [0015](../llama/patches/0015-rpc-embeddable-client-and-stoppable-server.patch) | ggml-rpc: let an embedding host register servers and stop its own server safely |  | [#28967](https://github.com/ggml-org/llama.cpp/issues/28967) [#29413](https://github.com/ggml-org/llama.cpp/issues/29413) [#30415](https://github.com/ggml-org/llama.cpp/issues/30415) [#32651](https://github.com/ggml-org/llama.cpp/issues/32651) [#32896](https://github.com/ggml-org/llama.cpp/issues/32896) |
 | [0017](../llama/patches/0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-type.patch) | ggml-cpu(x86): byte-wise prefetch address, and a type clang accepts on MSVC targets |  | [#32548](https://github.com/ggml-org/llama.cpp/issues/32548) |
-| [0018](../llama/patches/0018-ggml-amx-free-the-aligned-buffer.patch) | ggml-cpu(amx): free the AMX weight buffer with ggml_aligned_free(), not free() |  |  |
 | [0020](../llama/patches/0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch) | ggml-alloc: validate the leafs before reusing a graph's allocation |  | [#28448](https://github.com/ggml-org/llama.cpp/issues/28448) [#30445](https://github.com/ggml-org/llama.cpp/issues/30445) |
 | [0022](../llama/patches/0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch) | ggml-cpu: batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically |  | [#32505](https://github.com/ggml-org/llama.cpp/issues/32505) |
 | [0023](../llama/patches/0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baseline.patch) | ggml-cpu(s390x): CPU variants that build with clang, and a scalar z13 baseline |  | [#14273](https://github.com/ggml-org/llama.cpp/issues/14273) |

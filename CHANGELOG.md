@@ -808,6 +808,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13800** (from b13795, five upstream commits). K-EXAONE drafts with its own MTP block
+  (`--spec-type draft-mtp`, `SpecType.DRAFT_MTP`), and a chat template may `join` items of any type. llama.cpp frees the
+  AMX weight buffer correctly on Windows itself now, so `patches/0018` is gone. A model with several MTP blocks of an
+  architecture for which llama.cpp runs one -- K-EXAONE, GLM, DeepSeek, Qwen3.5 and others -- fails its load by name when it is asked
+  to draft, where it ended the process (`patches/0122`). Tests: `CApiExaoneMoe`, `CApiMtp`, `CApiTemplate`.
 - **llama.cpp b13795** (from b13794, one upstream commit; the patch series applies unchanged). Microsoft's BitNet b1.58
   2B4T runs with the squared ReLU of its feed-forward (#36177), which its file names; every BitNet ran SiLU before. Tests:
   `CApiBitNet`, over a BitNet the test generator writes now.

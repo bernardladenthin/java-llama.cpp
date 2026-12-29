@@ -663,6 +663,23 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // K-EXAONE (arch "exaone-moe"), in the layout of upstream's converter (ExaoneMoEModel in conversion/exaone.py):
+    // sliding-window layers with RoPE (0 and 2) next to a full-attention one without positions (1), a norm on the query
+    // and key heads, a leading dense block, then four experts behind a sigmoid router with a selection bias, plus a
+    // shared expert. The MTP blocks that follow (b13799, #36005) are dense, have an output norm of their own, and
+    // rotate although they attend to every position. Top-2 routing, 2 kv heads.
+    static tiny_model_spec exaone_moe(int window = 8, const std::string &prefix = "jllama-exaone-moe",
+                                      int n_layer_nextn = 0) {
+        tiny_model_spec spec = of("exaone-moe", prefix);
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.experts(4, 2);
+        spec.sliding(window, {1, 0, 1});
+        spec.n_layer_nextn = n_layer_nextn;
+        spec.swa_pattern.resize(spec.n_layer + n_layer_nextn, 0); // full attention in the MTP blocks
+        return spec;
+    }
+
     // DeepSeek-V2/V3's decoder (arch "deepseek2", the layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash too):
     // multi-head latent attention -- the query through a low-rank projection (attn_q_a, a norm, attn_q_b), the
     // keys and values compressed into one latent row per token (attn_kv_a_mqa, a norm) that the KV cache keeps
@@ -1633,7 +1650,12 @@ class decoder_writer {
         matrix(p + "nextn.eh_proj.weight", {2 * spec.n_embd, spec.n_embd});
         ones(p + "nextn.enorm.weight", spec.n_embd);
         ones(p + "nextn.hnorm.weight", spec.n_embd);
+        if (nextn_head_norm()) {
+            ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
+        }
     }
+    // the MTP block normalises its output itself; without, the trunk's output norm serves both
+    virtual bool nextn_head_norm() const { return false; }
     void gated_ffn(const std::string &p, int n_ff) {
         matrix(p + "ffn_gate.weight", {spec.n_embd, n_ff});
         up_down(p, spec.n_embd, n_ff);
@@ -2002,6 +2024,28 @@ class minicpm5_moe_writer : public shared_expert_moe_writer {
   protected:
     void after_attention(const std::string &p) override {
         matrix(p + "attn_gate.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+    }
+};
+
+// K-EXAONE: a norm on the query and key heads, sliding-window layers with RoPE next to full-attention ones without
+// positions, and an MTP block with a dense feed-forward and a norm of its own.
+class exaone_moe_writer : public shared_expert_moe_writer {
+  public:
+    using shared_expert_moe_writer::shared_expert_moe_writer;
+
+  protected:
+    void arch_keys() override {
+        shared_expert_moe_writer::arch_keys();
+        sigmoid_router();
+        sliding_window(static_cast<uint32_t>(spec.n_swa));
+        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+    }
+    bool nextn_head_norm() const override { return true; }
+    bool moe_layer(int il) const override { return il < spec.n_layer && shared_expert_moe_writer::moe_layer(il); }
+    void before_attention(const std::string &p) override { qk_norms(p, spec.head_dim); }
+    void layer(int il, const std::string &p) override {
+        shared_expert_moe_writer::layer(il, p);
+        amplify_attention(p + "attn_v.weight", p + "attn_output.weight");
     }
 };
 
@@ -2544,6 +2588,7 @@ class glm_dsa_writer : public deepseek2_writer {
     static constexpr int IDX_HEADS = 16;
 
     bool loop() const { return spec.loop_end > 0; }
+    bool nextn_head_norm() const override { return true; }
 
     void arch_keys() override {
         deepseek2_writer::arch_keys();
@@ -2571,7 +2616,6 @@ class glm_dsa_writer : public deepseek2_writer {
         const bool trunk = il < spec.n_layer;
         if (!trunk) {
             nextn(p);
-            ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
         }
         deepseek2_writer::layer(il, p);
         amplify_attention(p + "attn_v_b.weight", p + "attn_output.weight");
@@ -3009,6 +3053,7 @@ class nemochonk_writer : public decoder_writer {
         f.str(f.key("router_bias_space"), spec.router_bias_space);
     }
     bool has_output_norm() const override { return !spec.mtp_only; } // an MTP sidecar has no output norm of the trunk
+    bool nextn_head_norm() const override { return true; }
     void global_extras() override {
         if (!spec.mtp_only) {
             fixed("hc_head_read.weight", {STREAMS}, hc_read); // the streams the output norm reads
@@ -3028,7 +3073,6 @@ class nemochonk_writer : public decoder_writer {
             hyper_connections(p, "attn");
         } else {
             nextn(p);
-            ones(p + "nextn.shared_head_norm.weight", n);
         }
         if (recurrent(il)) {
             const int d = STATE * GROUPS, v = VHEAD * GROUPS;
@@ -3111,6 +3155,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"domynedge", &make_writer<domyn_edge_writer>},
         {"quark", &make_writer<quark_writer>},
         {"ergo", &make_writer<ergo_writer>},
+        {"exaone-moe", &make_writer<exaone_moe_writer>},
         {"grovemoe", &make_writer<grovemoe_writer>},
         {"deepseek2", &make_writer<deepseek2_writer>},
         {"glm-dsa", &make_writer<glm_dsa_writer>},

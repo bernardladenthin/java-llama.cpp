@@ -11,6 +11,14 @@ themselves. Moved here from `CLAUDE.md`, which lists only the patches still carr
 records why the patch went and what guard, if any, stays behind -- read the matching note before
 reintroducing a patch for the same defect.
 
+**`0018` was dropped at the b13800 bump.** Upstream [#34909](https://github.com/ggml-org/llama.cpp/pull/34909) frees
+the AMX weight buffer with `ggml_aligned_free(buffer->context, buffer->size)`, the line of the patch. On Windows it was
+allocated with `_aligned_malloc()` and freed with `free()`, which corrupted the heap and ended the process
+(`STATUS_HEAP_CORRUPTION`) when a model was unloaded on a CPU with AMX -- measured on a rented Granite Rapids machine:
+the `sapphirerapids` module 6 of 6 runs, every other module none, and none of twelve with the patch. The guard stays:
+`llama/cmake/check-aligned-free-pairing.cmake` fails the configure on every platform when a ggml source allocates with
+`ggml_aligned_malloc` and does not free with `ggml_aligned_free`, since no machine without AMX can show it.
+
 **`0082` was dropped at the b13269 bump** (the first number that carries the check is b13234). Upstream
 [#29286](https://github.com/ggml-org/llama.cpp/pull/29286) checks every target layer an EAGLE-3 or DFlash draft
 names, and the draft's encoder width, in `llama_context`'s constructor, before the speculative state is built, so

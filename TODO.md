@@ -351,6 +351,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13795-b13800 bump (2026-12-29)**: K-EXAONE runs on generated files only, never on the real 236B model, so
+  neither its MTP block's gain nor the converter's tensors are checked against it; an MTP sidecar (the block alone, `-md`)
+  is not possible for it, since the loader wants the trunk's output norm and the converter has no `--mtp` for it. The
+  AMX fix that replaced `patches/0018` (#34909) was not run on an AMX machine; it is the line the patch had.
 - **From the b13794-b13795 bump (2026-12-29)**: Microsoft's BitNet b1.58 2B4T runs on generated files only, never on the
   real model, and nothing holds the ternary weights its converter writes.
 - **llama.cpp issues found while linking the patches (2026-12-29)**: #36027 also reports a JSON schema count above
@@ -1385,10 +1389,7 @@ bump checklist once the pin is bumped past it.
   `llama_server`), `0007` (`llama_server_attach`), `0008` (`llama_server_set_worker_command`), `0014` (`common_log_set_callback`), `0015`
   (stoppable server, `ggml_backend_rpc_server_port`, a failed registration reported as an error,
   transport fixes), `0017` (x86 prefetch helper),
-  **`0018`** (the AMX buffer released with `free()` instead of `ggml_aligned_free` -- one line, with
-  the 6/6-against-0/6 measurement in its header and a configure-time guard that is red without it;
-  the clearest submission of the set, since the defect reproduces on any AMX machine and the fix
-  copies the line `ggml-backend.cpp` already has), `0020` (validate leaf allocations before
+  `0020` (validate leaf allocations before
   reusing a graph allocation), `0021` (a slot file carries the LoRA config its state was computed with; its earlier halves
   went upstream as #30367 at b12416 and #32434 at b12498), `0022` (batch an expert's tokens
   through gemm in the repack `MUL_MAT_ID` and hand its work out dynamically -- submitted **without**

@@ -2532,6 +2532,20 @@ TEST(CApiTemplate, AFilterTakesADottedAttributePath) {
               "x|b,a|function|a,b|2|x,x|p,q");
 }
 
+TEST(CApiTemplate, JoinTakesItemsOfAnyType) {
+    // Jinja of b13797 (#36141): join refused every item but a string or a number ("join() can only join arrays of
+    // strings or numerics"), so a template that joins the values of a tool's enum failed for one with true or null. The
+    // expectation is what jinja2 3.1.6 renders; an undefined item is empty.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}{%- if tools -%}"
+                             "|{{ tools[0].function.parameters.properties.t.enum|join(', ') }}{%- endif -%}"
+                             "|{{ ['a', 1, 1.5, true, none, [1, 'x'], (1, 'x'), {'k': 1}, missing, 'b']|join(' ; ') }}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-join", tmpl,
+                                   R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function",)"
+                                   R"("function":{"name":"f","parameters":{"type":"object","properties":)"
+                                   R"({"t":{"enum":["on",true,null,2]}}}}}]})"),
+              "x|on, True, None, 2|a ; 1 ; 1.5 ; True ; None ; [1, 'x'] ; (1, 'x') ; {'k': 1} ;  ; b");
+}
+
 TEST(CApiTemplate, CapitalizeAndTitleTreatAConcatenatedStringAsOne) {
     // Jinja of b13749 (#36066): a string put together from parts keeps them apart (the user's text is marked), and
     // capitalize and title started anew in each part. The expectation is what jinja2 3.1.6 renders.
@@ -5477,13 +5491,14 @@ TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductOfTheirHeadDim
 
 TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArchitectures) {
     // TODO GN1, the q/k norms of other architectures than Ergo: the same w and 1 / w, paired as NeoX RoPE pairs
-    // dimensions (j and j + n/2; IMROPE pairs the same way), over Apertus, HY-V3 (its MTP block too) and Qwen3-VL.
-    // Gemma 4 is left out: its KV-shared layers read the keys of another layer, normalised with
-    // that layer's weights. Each must answer what weights all one answer, and differently with either alone.
+    // dimensions (j and j + n/2; IMROPE pairs the same way), over Apertus, HY-V3 (its MTP block too), Qwen3-VL and
+    // K-EXAONE. Gemma 4 is left out: its KV-shared layers read the keys of another layer, normalised with that layer's
+    // weights. Each must answer what weights all one answer, and differently with either alone.
     const std::vector<std::pair<std::string, tiny_model_spec>> specs = {
         {"apertus", tiny_model_spec::apertus(0, "jllama-c-api-qk-neox-apertus")},
         {"hy_v3", tiny_model_spec::mtp("jllama-c-api-qk-neox-hyv3")},
         {"qwen3vl", tiny_model_spec::qwen3vl("jllama-c-api-qk-neox-qwen3vl")},
+        {"exaone_moe", tiny_model_spec::exaone_moe(8, "jllama-c-api-qk-neox-exaone-moe")},
     };
     for (const auto &named : specs) {
         SCOPED_TRACE(named.first);
@@ -5604,6 +5619,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"minicpm5_moe", spec(tiny_model_spec::minicpm5_moe("jllama-c-api-every-tensor-minicpm5"))},
         {"minimax_m3", spec(tiny_model_spec::minimax_m3("jllama-c-api-every-tensor-minimax-m3"))},
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
+        {"exaone_moe", spec(tiny_model_spec::exaone_moe(8, "jllama-c-api-every-tensor-exaone-moe", 1))},
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
         {"inkling2_loop",
@@ -5773,6 +5789,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
         {"qwen35moe", {{"blk.2.", mtp}}},
         {"nemochonk", {{"blk.3.", mtp}}},
         {"glm_dsa", {{"blk.5.", mtp}}},
+        {"exaone_moe", {{"blk.3.", mtp}}},
         {"rwkv7",
          {{"blk.0.time_mix_v0.weight", "the first layer's value is v_first itself; RWKV7 mixes it in from layer 1 on "
                                        "(llama.cpp loads layer 0's as 'actually not used')"},
@@ -5855,7 +5872,7 @@ INSTANTIATE_TEST_SUITE_P(
                       sweep_case{"llama4"}, sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
                       sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"},
                       sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"},
-                      sweep_case{"inkling2_loop"}, sweep_case{"bitnet"}),
+                      sweep_case{"inkling2_loop"}, sweep_case{"bitnet"}, sweep_case{"exaone_moe"}),
     sweep_case_name);
 
 namespace {
@@ -6222,6 +6239,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::granite_moe("jllama-c-api-scales-granite-moe"));
     expect_weight_scales_applied(tiny_model_spec::qwen35moe("jllama-c-api-scales-qwen35moe"));
     expect_weight_scales_applied(tiny_model_spec::minimax_m3("jllama-c-api-scales-minimax-m3"));
+    expect_weight_scales_applied(tiny_model_spec::exaone_moe(8, "jllama-c-api-scales-exaone-moe"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -10177,6 +10195,34 @@ void expect_restore_continues_from_a_checkpoint(jllama_model *model, const std::
     }
 }
 
+// A model with sliding-window layers cannot be rolled back, so the server keeps context checkpoints for it: it answers
+// the same over the cached prompt, and from a slot saved, erased and restored, whose file carries the checkpoints and
+// which continues from one of them (with `check_written` something was written and read back whole). The restored
+// answer evaluates another split of the prompt than the cached one, so the probabilities are compared, not the text
+// (F272).
+void expect_answers_and_restores_from_a_checkpoint(const tiny_model_spec &spec, bool check_written) {
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-" + spec.arch);
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    at_scope_exit remove_files([&]() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        std::filesystem::remove_all(dir, ignored);
+    });
+    // without the host-memory prompt cache, so the slot file is the only place the state can come from
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    at_scope_exit free_model([model]() { jllama_model_free(model); });
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, spec.arch));
+    const std::string request =
+        R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
+    json second, third, after_restore;
+    answer_over_the_cached_prompt(model, request, {"cache_n"}, second, third);
+    ASSERT_NO_FATAL_FAILURE(expect_restore_continues_from_a_checkpoint(model, spec.arch + ".bin", request, third,
+                                                                       check_written, after_restore));
+}
+
 // The same weights with a window of 4 (`narrow_spec`) and one no prompt here fills (`wide_spec`), only the metadata
 // different: a prompt inside both windows gets the same probabilities, a longer one does not -- the sliding-window
 // layers of the narrow model no longer see its beginning.
@@ -10502,26 +10548,7 @@ TEST(CApiErgo, AnErgoModelAnswersAndRestoresItsSlot) {
     // experts --, answer the same over the cached prompt, and from a slot saved, erased and restored, whose
     // file carries the context checkpoints a sliding window needs (it cannot be rolled back); the request
     // after the restore continues from one, evaluating at most the last two prompt tokens.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo"));
-    ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-ergo");
-    ASSERT_TRUE(std::filesystem::create_directories(dir));
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "ergo"));
-    const std::string request =
-        R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
-    json second, third;
-    answer_over_the_cached_prompt(model, request, {"cache_n"}, second, third);
-
-    // two splits of the prompt, whose logits differ by rounding: compared by the probabilities (F272)
-    json after_restore;
-    ASSERT_NO_FATAL_FAILURE(
-        expect_restore_continues_from_a_checkpoint(model, "ergo.bin", request, third, false, after_restore));
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
-    std::filesystem::remove_all(dir, ignored);
+    expect_answers_and_restores_from_a_checkpoint(tiny_model_spec::ergo(8, "jllama-c-api-ergo"), false);
 }
 
 TEST(CApiErgo, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
@@ -11260,6 +11287,125 @@ TEST(CApiMiniMaxM3, TheQuantizerKeepsTheIndexerInF32) {
     std::filesystem::remove(path, ignored);
 }
 
+// K-EXAONE (arch "exaone-moe", tiny_model_spec::exaone_moe) and its MTP block (b13799, #36005): sliding-window layers
+// with RoPE next to a full-attention one without positions, a leading dense block, then experts behind a sigmoid router
+// with a selection bias and a shared expert. No model of the CI set has the architecture; its cases are coverage of it
+// unless a comment names a red check.
+TEST(CApiExaoneMoe, AnExaoneMoeModelAnswersAndRestoresItsSlotFromACheckpoint) {
+    expect_answers_and_restores_from_a_checkpoint(tiny_model_spec::exaone_moe(8, "jllama-c-api-exaone-moe"), true);
+}
+
+TEST(CApiExaoneMoe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::exaone_moe(8, "jllama-c-api-exaone-moe-ub"));
+    ASSERT_FALSE(path.empty());
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint on a long wall, how are you", 6), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiExaoneMoe, TheSlidingWindowLimitsWhatItsLayersSee) {
+    expect_the_window_limits_what_the_layers_see(tiny_model_spec::exaone_moe(4, "jllama-c-api-exaone-moe-w4"),
+                                                 tiny_model_spec::exaone_moe(512, "jllama-c-api-exaone-moe-w512"));
+}
+
+TEST(CApiExaoneMoe, TwoSlotsAtOnceAnswerAsEachAlone) {
+    expect_two_slots_alike_in_both_caches(tiny_model_spec::exaone_moe(8, "jllama-c-api-exaone-moe-slots"));
+}
+
+TEST(CApiExaoneMoe, TheMtpBlockDraftsAndLeavesTheAnswerAsItIs) {
+    // Until b13798 the block was read and left out ("preserved but unused").
+    expect_rejected_mtp_drafts_leave_the_answer(tiny_model_spec::exaone_moe(8, "jllama-c-api-exaone-moe-mtp", 1), {});
+}
+
+TEST(CApiExaoneMoe, TheMtpBlockRotatesAlthoughItAttendsToEveryPosition) {
+    // The trunk's full-attention layers have no positions, and the MTP block, full attention too, rotates (b13799).
+    // The answer is the trunk's either way, but how sure the block is of its drafts is its own: with
+    // --spec-draft-p-min a draft ends at the first token it gives less than that probability. With the trunk's
+    // attention silenced only the block's can read the base of RoPE, so another base changes how many tokens it
+    // drafts, and leaves the answers alone. Without positions in the block nothing
+    // of its graph reads them, and the process ends at the first decode (measured).
+    const std::set<int> trunk = {0, 1, 2};
+    struct drafting {
+        std::vector<json> answers;
+        std::vector<int> drafted; // the tokens drafted up to the end of each prompt's answer
+    };
+    const auto draft_with = [&](float base) {
+        tiny_model_spec spec = tiny_model_spec::exaone_moe(8, "jllama-c-api-exaone-moe-rope", 1);
+        spec.extra_f32 = {{"rope.freq_base", base}};
+        const std::string path = write_tiny_llama_gguf(spec);
+        const std::string quiet = with_attention_outputs_zeroed(path, "jllama-c-api-exaone-moe-rope-quiet", trunk);
+        EXPECT_FALSE(quiet.empty());
+        drafting got;
+        jllama_model *model = load_tiny(quiet, {"--spec-type", "draft-mtp", "--spec-draft-p-min", "0.15"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model != nullptr) {
+            for (const char *prompt : {"Hello there", "Yellow paint on a long wall", "The quick brown fox jumps"}) {
+                got.answers.push_back(greedy_completion(model, 48, prompt));
+                got.drafted.push_back(drafted_tokens(model));
+            }
+            jllama_model_free(model);
+        }
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        std::filesystem::remove(quiet, ignored);
+        return got;
+    };
+    const drafting reference = draft_with(1e6f);
+    const drafting other = draft_with(100.0f);
+    ASSERT_EQ(reference.answers.size(), 3u);
+    ASSERT_EQ(other.answers.size(), 3u);
+    for (size_t i = 0; i < reference.answers.size(); ++i) {
+        SCOPED_TRACE(i);
+        expect_same_greedy_answer(reference.answers[i], other.answers[i]);
+    }
+    std::printf("exaone-moe drafts: %s with a base of 1e6, %s with 100\n", json(reference.drafted).dump().c_str(),
+                json(other.drafted).dump().c_str());
+    EXPECT_GT(reference.drafted.back(), 0) << "the MTP block drafted nothing";
+    EXPECT_NE(reference.drafted, other.drafted) << "the MTP block does not read the base of RoPE";
+}
+
+TEST(CApiMtp, SeveralMtpBlocksAreRefusedByNameWhereOneIsAllLlamaCppRuns) {
+    // The MTP graphs of sixteen architectures run one block and assert it, so a file with two --
+    // num_nextn_predict_layers is the model's -- loaded, and ended the process once it was asked to draft. patches/0122
+    // refuses the MTP context; the model itself still answers without drafting.
+    const std::vector<tiny_model_spec> specs = {tiny_model_spec::exaone_moe(8, "jllama-c-api-two-mtp-exaone", 2),
+                                                tiny_model_spec::glm_dsa("jllama-c-api-two-mtp-glm-dsa", 2),
+                                                tiny_model_spec::qwen35("jllama-c-api-two-mtp-qwen35", 2)};
+    for (const tiny_model_spec &spec : specs) {
+        SCOPED_TRACE(spec.arch);
+        const std::string path = write_tiny_llama_gguf(spec);
+        ASSERT_FALSE(path.empty());
+        expect_load_refused(path, {"--spec-type", "draft-mtp"},
+                            {spec.arch + " drafts with one MTP block, the model has 2"}, reason_in::either);
+        ASSERT_NO_FATAL_FAILURE(expect_loads_and_answers(path));
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
+TEST(CApiMtp, TheArchitecturesOfASingleMtpBlockAreThoseWhoseGraphAssertsOne) {
+    // patches/0122 names the architectures; each graph that asserts a single block has to be among them, and none else.
+    const std::filesystem::path src = std::filesystem::path(JLLAMA_LLAMA_CPP_SOURCE_DIR) / "src";
+    const std::string context = file_contents(src / "llama-context.cpp");
+    const size_t begin = context.find("jllama-single-mtp-block-begin"),
+                 end = context.find("jllama-single-mtp-block-end");
+    ASSERT_NE(begin, std::string::npos);
+    ASSERT_NE(end, std::string::npos);
+    const auto count = [](const std::string &text, const std::string &needle) {
+        int n = 0;
+        for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) {
+            ++n;
+        }
+        return n;
+    };
+    int asserting = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(src / "models")) {
+        asserting += count(file_contents(entry.path()), "GGML_ASSERT(hparams.n_layer_nextn == 1");
+    }
+    EXPECT_GT(asserting, 0);
+    EXPECT_EQ(count(context.substr(begin, end - begin), "case LLM_ARCH_"), asserting);
+}
+
 // GLM-5.2 (arch "glm-dsa", tiny_model_spec::glm_dsa): the latent attention of deepseek2 behind DeepSeek's sparse
 // attention, whose indexer some layers have and the others share, in two KV caches (the latent rows and the
 // indexer's keys), and an MTP block; and GLM-5.4 (arch "glm-loop", b13688 #35707, tiny_model_spec::glm_loop), whose
@@ -11333,22 +11479,7 @@ TEST(CApiGlmDsa, AnIndexerKeyLengthTheRotationCannotTakeFailsTheLoadByName) {
 TEST(CApiGlmLoop, AGlmLoopModelAnswersAndRestoresItsSlotFromACheckpoint) {
     // The second pass's window cannot be rolled back, so the server keeps context checkpoints for the model: the
     // slot file carries them next to the three caches, and the request after the restore continues from one.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::glm_loop(8, "jllama-c-api-glm-loop"));
-    ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = fresh_dir("jllama-slots-glm-loop");
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    at_scope_exit free_model([model]() { jllama_model_free(model); });
-    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "glm-loop"));
-    const std::string request =
-        R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
-    json second, third, after_restore;
-    answer_over_the_cached_prompt(model, request, {"cache_n"}, second, third);
-    ASSERT_NO_FATAL_FAILURE(
-        expect_restore_continues_from_a_checkpoint(model, "glm-loop.bin", request, third, true, after_restore));
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
-    std::filesystem::remove_all(dir, ignored);
+    expect_answers_and_restores_from_a_checkpoint(tiny_model_spec::glm_loop(8, "jllama-c-api-glm-loop"), true);
 }
 
 TEST(CApiGlmLoop, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
@@ -30367,6 +30498,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         // the activation of its shared expert, which the walk meets before the experts
         {"minimax_m3", tiny_model_spec::minimax_m3("jllama-c-api-train-minimax-m3"), "SWIGLU_OAI"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
+        {"exaone_moe", tiny_model_spec::exaone_moe(8, "jllama-c-api-train-exaone-moe"), "MUL_MAT_ID"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
         {"llama4", tiny_model_spec::llama4("jllama-c-api-train-llama4"), "MUL_MAT_ID"},
