@@ -233,6 +233,9 @@ struct tiny_model_spec {
     // split.tensors.count -- and the path returned is the first file's. The weights are the unsplit
     // model's (same seed, same order), so both answer alike.
     std::string split_dir = {};
+    // The alignment of the tensor data, a power of two, which every file of the model names (general.alignment);
+    // 0: ggml's default of 32, and no key.
+    uint32_t alignment = 0;
     // > 0: a Mamba state that grows by exp(dt * ssm_a_growth) with every token instead of decaying,
     // so a long enough prompt overflows it to inf
     float ssm_a_growth = 0.0f;
@@ -400,6 +403,8 @@ struct tiny_model_spec {
     // deepseek2: every weight of attn_q_b multiplied by this factor after its draw, which multiplies every
     // attention logit by it (the query's nope and rope parts both come out of attn_q_b, and RoPE is linear)
     float query_factor = 1.0f;
+    // bitnet: the factor of the feed-forward's gate matrices
+    float ffn_gate_factor = 1.0f;
     // deepseek2: the leading dense blocks (leading_dense_block_count); the rest are experts. n_layer makes every
     // block dense, the layout the converter writes for a DeepSeek-V2 without routed experts.
     int n_dense_lead = 1;
@@ -439,6 +444,8 @@ struct tiny_model_spec {
     // the last indexer_local_blocks always among them
     uint32_t indexer_block_size = 4;
     uint32_t indexer_local_blocks = 1;
+    // minimax-m3: the query heads of the indexer; 0 is one per key head, the only number llama.cpp runs
+    int indexer_n_head = 0;
     // glm-loop: the layers [loop_start, loop_end) run twice. Each pass is gated: the pass's output is its input plus
     // beta times what the pass changed, beta = sigmoid(gate . rms_norm(input) + bias), one gate and bias per pass.
     // The gates are alternating +-loop_gate_weight and draw no random numbers, so a glm-dsa of the same shape has the
@@ -656,6 +663,23 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // K-EXAONE (arch "exaone-moe"), in the layout of upstream's converter (ExaoneMoEModel in conversion/exaone.py):
+    // sliding-window layers with RoPE (0 and 2) next to a full-attention one without positions (1), a norm on the query
+    // and key heads, a leading dense block, then four experts behind a sigmoid router with a selection bias, plus a
+    // shared expert. The MTP blocks that follow (b13799, #36005) are dense, have an output norm of their own, and
+    // rotate although they attend to every position. Top-2 routing, 2 kv heads.
+    static tiny_model_spec exaone_moe(int window = 8, const std::string &prefix = "jllama-exaone-moe",
+                                      int n_layer_nextn = 0) {
+        tiny_model_spec spec = of("exaone-moe", prefix);
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.experts(4, 2);
+        spec.sliding(window, {1, 0, 1});
+        spec.n_layer_nextn = n_layer_nextn;
+        spec.swa_pattern.resize(spec.n_layer + n_layer_nextn, 0); // full attention in the MTP blocks
+        return spec;
+    }
+
     // DeepSeek-V2/V3's decoder (arch "deepseek2", the layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash too):
     // multi-head latent attention -- the query through a low-rank projection (attn_q_a, a norm, attn_q_b), the
     // keys and values compressed into one latent row per token (attn_kv_a_mqa, a norm) that the KV cache keeps
@@ -809,6 +833,18 @@ struct tiny_model_spec {
     // Its activation is <arch>.hidden_activation when the file names one (extra_str), else exact GELU (b13549).
     static tiny_model_spec gptneox(const std::string &prefix = "jllama-gptneox") { return of("gptneox", prefix); }
 
+    // BitNet (arch "bitnet"): the llama decoder with a norm in front of the attention's output projection and one in
+    // front of the feed-forward's down projection, the output tied to the token embedding. Its feed-forward gate runs
+    // the activation the file names (<arch>.hidden_activation, "relu2" for Microsoft's b1.58 2B4T since b13795), or
+    // SiLU without the key.
+    static tiny_model_spec bitnet(const std::string &prefix = "jllama-bitnet", const std::string &activation = "") {
+        tiny_model_spec spec = of("bitnet", prefix);
+        if (!activation.empty()) {
+            spec.extra_str = {{"hidden_activation", activation}};
+        }
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec = of("llama", prefix);
@@ -879,6 +915,27 @@ inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
     return false;
 }
 
+// An empty GGUF whose tensors will lie `alignment` bytes apart (tiny_model_spec::alignment), nullptr when it cannot be
+// made. ggml takes the alignment from a file it reads only -- setting general.alignment on a context leaves its padding
+// at 32 --, so an empty file with the key is written and read back.
+inline gguf_context *init_empty_gguf(uint32_t alignment = 0) {
+    gguf_context *g = gguf_init_empty();
+    if (alignment == 0) {
+        return g;
+    }
+    gguf_set_val_u32(g, "general.alignment", alignment);
+    const std::string path = unique_gguf_path("jllama-aligned");
+    const bool written = write_gguf_whole(g, path);
+    gguf_free(g);
+    if (!written) {
+        return nullptr;
+    }
+    g = gguf_init_from_file(path.c_str(), {/*no_alloc*/ true, /*ctx*/ nullptr});
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return g;
+}
+
 // Writes g to path and, with a shard, the shard into a directory of its own next to it (<path without .gguf>.shards/
 // last-layer.gguf, an extra shard as --shard takes it), freeing the shard: path, or "" with neither file left behind
 // when a write fails part way (a full disk).
@@ -926,12 +983,12 @@ inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &
 // the main file unless a generator points it at a shard of its own.
 class gguf_file {
   public:
-    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16 * MIB)
-        : gguf_file(arch, seed, ctx_bytes, true) {}
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16 * MIB, uint32_t alignment = 0)
+        : gguf_file(arch, seed, ctx_bytes, alignment, true) {}
     // a file without general.architecture (an importance matrix has none)
     struct no_architecture {};
     gguf_file(no_architecture, unsigned seed, size_t ctx_bytes = 16 * MIB)
-        : gguf_file(std::string(), seed, ctx_bytes, false) {}
+        : gguf_file(std::string(), seed, ctx_bytes, 0, false) {}
     ~gguf_file() {
         gguf_free(g);
         ggml_free(ctx);
@@ -1080,8 +1137,9 @@ class gguf_file {
     std::string write_to(const std::string &path) { return write_gguf_whole(g, path) ? path : std::string(); }
 
   private:
-    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, bool with_architecture)
-        : arch_(arch), rng(seed), g(gguf_init_empty()), to(g) {
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, uint32_t alignment, bool with_architecture)
+        : arch_(arch), rng(seed), g(init_empty_gguf(alignment)), to(g) {
+        GGML_ASSERT(g != nullptr);
         ggml_init_params ip = {ctx_bytes, nullptr, false};
         ctx = ggml_init(ip);
         if (with_architecture) {
@@ -1432,7 +1490,8 @@ void add_dac_decoder(Add &add, const std::string &w, int c_in, int d0, const std
 class decoder_writer {
   public:
     explicit decoder_writer(const tiny_model_spec &model)
-        : spec(model), f(model.arch, 42, context_bytes(model)), n_layer_all(model.n_layer + model.n_layer_nextn) {}
+        : spec(model), f(model.arch, 42, context_bytes(model), model.alignment),
+          n_layer_all(model.n_layer + model.n_layer_nextn) {}
     virtual ~decoder_writer() = default;
     decoder_writer(const decoder_writer &) = delete;
     decoder_writer &operator=(const decoder_writer &) = delete;
@@ -1444,7 +1503,7 @@ class decoder_writer {
         vocabulary();
         globals();
         const bool split = !spec.split_dir.empty();
-        shard_ = shard_path != nullptr || split ? gguf_init_empty() : nullptr;
+        shard_ = shard_path != nullptr || split ? init_empty_gguf(spec.alignment) : nullptr;
         for (int il = 0; il < n_layer_all; ++il) {
             if (spec.mtp_only && il < spec.n_layer) {
                 continue;
@@ -1591,7 +1650,12 @@ class decoder_writer {
         matrix(p + "nextn.eh_proj.weight", {2 * spec.n_embd, spec.n_embd});
         ones(p + "nextn.enorm.weight", spec.n_embd);
         ones(p + "nextn.hnorm.weight", spec.n_embd);
+        if (nextn_head_norm()) {
+            ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
+        }
     }
+    // the MTP block normalises its output itself; without, the trunk's output norm serves both
+    virtual bool nextn_head_norm() const { return false; }
     void gated_ffn(const std::string &p, int n_ff) {
         matrix(p + "ffn_gate.weight", {spec.n_embd, n_ff});
         up_down(p, spec.n_embd, n_ff);
@@ -1963,6 +2027,28 @@ class minicpm5_moe_writer : public shared_expert_moe_writer {
     }
 };
 
+// K-EXAONE: a norm on the query and key heads, sliding-window layers with RoPE next to full-attention ones without
+// positions, and an MTP block with a dense feed-forward and a norm of its own.
+class exaone_moe_writer : public shared_expert_moe_writer {
+  public:
+    using shared_expert_moe_writer::shared_expert_moe_writer;
+
+  protected:
+    void arch_keys() override {
+        shared_expert_moe_writer::arch_keys();
+        sigmoid_router();
+        sliding_window(static_cast<uint32_t>(spec.n_swa));
+        f.u32s(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+    }
+    bool nextn_head_norm() const override { return true; }
+    bool moe_layer(int il) const override { return il < spec.n_layer && shared_expert_moe_writer::moe_layer(il); }
+    void before_attention(const std::string &p) override { qk_norms(p, spec.head_dim); }
+    void layer(int il, const std::string &p) override {
+        shared_expert_moe_writer::layer(il, p);
+        amplify_attention(p + "attn_v.weight", p + "attn_output.weight");
+    }
+};
+
 // MiniMax M3: a norm on the query and key heads, and an indexer in the layers with a sparse attention.
 class minimax_m3_writer : public shared_expert_moe_writer {
   public:
@@ -1972,19 +2058,20 @@ class minimax_m3_writer : public shared_expert_moe_writer {
     void arch_keys() override {
         shared_expert_moe_writer::arch_keys();
         sigmoid_router();
-        indexer_keys(spec.n_head_kv, spec.indexer_key_length);
+        indexer_keys(indexer_heads(), spec.indexer_key_length);
         f.u32(f.key("attention.indexer.block_size"), spec.indexer_block_size);
         f.u32(f.key("attention.indexer.local_blocks"), spec.indexer_local_blocks);
         if (spec.indexer_types_key) {
             indexer_types();
         }
     }
+    int indexer_heads() const { return spec.indexer_n_head > 0 ? spec.indexer_n_head : spec.n_head_kv; }
     void before_attention(const std::string &p) override { qk_norms(p, spec.head_dim); }
     void layer(int il, const std::string &p) override {
         shared_expert_moe_writer::layer(il, p);
         amplify_attention(p + "attn_v.weight", p + "attn_output.weight");
         if (spec.indexer_types[il] != 0) {
-            random(p + "indexer.q_proj.weight", {spec.n_embd, spec.n_head_kv * spec.indexer_key_length}, 0.5f);
+            random(p + "indexer.q_proj.weight", {spec.n_embd, indexer_heads() * spec.indexer_key_length}, 0.5f);
             random(p + "indexer.k_proj.weight", {spec.n_embd, spec.indexer_key_length}, 0.5f);
             ones(p + "indexer.q_norm.weight", spec.indexer_key_length);
             ones(p + "indexer.k_norm.weight", spec.indexer_key_length);
@@ -2127,6 +2214,21 @@ class qwen1_writer : public decoder_writer {
         matrix(p + "attn_output.weight", {n, n});
         ones(p + "ffn_norm.weight", n);
         gated_ffn(p, spec.n_ff / 2);
+    }
+};
+
+// BitNet: a norm before each projection back to the width of the model, the output tied.
+class bitnet_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    bool tied_output() const override { return true; }
+    void after_attention(const std::string &p) override { ones(p + "attn_sub_norm.weight", spec.n_embd); }
+    void feed_forward(const std::string &p) override {
+        ones(p + "ffn_sub_norm.weight", spec.n_ff);
+        decoder_writer::feed_forward(p);
+        scale_values(tensor(p + "ffn_gate.weight"), spec.ffn_gate_factor);
     }
 };
 
@@ -2486,6 +2588,7 @@ class glm_dsa_writer : public deepseek2_writer {
     static constexpr int IDX_HEADS = 16;
 
     bool loop() const { return spec.loop_end > 0; }
+    bool nextn_head_norm() const override { return true; }
 
     void arch_keys() override {
         deepseek2_writer::arch_keys();
@@ -2513,7 +2616,6 @@ class glm_dsa_writer : public deepseek2_writer {
         const bool trunk = il < spec.n_layer;
         if (!trunk) {
             nextn(p);
-            ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
         }
         deepseek2_writer::layer(il, p);
         amplify_attention(p + "attn_v_b.weight", p + "attn_output.weight");
@@ -2951,6 +3053,7 @@ class nemochonk_writer : public decoder_writer {
         f.str(f.key("router_bias_space"), spec.router_bias_space);
     }
     bool has_output_norm() const override { return !spec.mtp_only; } // an MTP sidecar has no output norm of the trunk
+    bool nextn_head_norm() const override { return true; }
     void global_extras() override {
         if (!spec.mtp_only) {
             fixed("hc_head_read.weight", {STREAMS}, hc_read); // the streams the output norm reads
@@ -2970,7 +3073,6 @@ class nemochonk_writer : public decoder_writer {
             hyper_connections(p, "attn");
         } else {
             nextn(p);
-            ones(p + "nextn.shared_head_norm.weight", n);
         }
         if (recurrent(il)) {
             const int d = STATE * GROUPS, v = VHEAD * GROUPS;
@@ -3047,11 +3149,13 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"graniteswitch", &make_writer<granite_switch_writer>},
         {"qwen", &make_writer<qwen1_writer>},
         {"gptneox", &make_writer<gptneox_writer>},
+        {"bitnet", &make_writer<bitnet_writer>},
         {"olmo2", &make_writer<olmo2_writer>},
         {"gemma4", &make_writer<gemma4_writer>},
         {"domynedge", &make_writer<domyn_edge_writer>},
         {"quark", &make_writer<quark_writer>},
         {"ergo", &make_writer<ergo_writer>},
+        {"exaone-moe", &make_writer<exaone_moe_writer>},
         {"grovemoe", &make_writer<grovemoe_writer>},
         {"deepseek2", &make_writer<deepseek2_writer>},
         {"glm-dsa", &make_writer<glm_dsa_writer>},
@@ -3089,13 +3193,47 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
 // embedding and output carry two padding rows past it, as the converter writes them. embd is the hidden
 // size; the heads stay 4 x 8 wide (key_length), and a DSpark draft (write_tiny_inkling2_dspark_gguf)
 // needs at least 130: its Markov head packs 2 + 2 * 64 values of every draw into a row of the hidden size.
-inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-inkling2", int n_swa = 8,
-                                            int embd = 32) {
-    const int EMBD = embd;
-    constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16, N_LAYER_A = 3;
+struct tiny_inkling2_spec {
+    std::string prefix = "jllama-inkling2";
+    int n_swa = 8;
+    int embd = 32;
+    std::vector<bool> swa = {true, false, true}; // a layer each: sliding window or full attention
+    int block_size = 2;                          // attn_res.block_size, the layers of a depth block
+    // Inkling 2 with a loop (arch "inkling2_loop", Inkling2LoopModel in conversion/inkling2.py): the layers
+    // [loop_start, loop_end) run loop_count times over the same weights, each pass from the input of the first one and
+    // with KV rows and convolution states of its own. From the second pass on, four controllers per layer (on the
+    // inputs of Q, K, V and the experts) forget a share of their input and add a share of a message, a depth mix of the
+    // blocks the pass before left. loop_end 0 writes the plain decoder: the weights of both are the same, since the
+    // loop's tensors are drawn after every other one.
+    int loop_start = 0, loop_end = 0;
+    uint32_t loop_count = 2;
+    bool loop_varying = false;                  // a loop whose passes the host may change; a single one is allowed
+    float loop_gain = 0.5f, loop_forget = 0.5f; // the spread of the controllers' two outputs, 0: they do nothing
+    static constexpr int LOOP_RANK = 6, LOOP_CTRL = 4; // LOOP_CTRL: the controllers of a layer
+
+    // a block before the loop, a loop of two blocks with both attention types, and a layer after it
+    static tiny_inkling2_spec loop(const std::string &prefix) {
+        tiny_inkling2_spec spec;
+        spec.prefix = prefix;
+        spec.swa = {true, false, true, false, true, true, false};
+        spec.loop_start = 2;
+        spec.loop_end = 6;
+        return spec;
+    }
+    int n_layer() const { return static_cast<int>(swa.size()); }
+    bool loops() const { return loop_end > 0; }
+    // how often a layer runs: the layers a DSpark draft counts (its last target layer is the final norm output)
+    int n_visits() const {
+        return n_layer() + (loops() ? static_cast<int>(loop_count - 1) * (loop_end - loop_start) : 0);
+    }
+};
+
+inline std::string write_tiny_inkling2_gguf(const tiny_inkling2_spec &spec) {
+    const int EMBD = spec.embd, n_swa = spec.n_swa, N_LAYER_A = spec.n_layer();
+    constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16;
     constexpr int N_EXPERT_A = 4, N_EXPERT_USED_A = 2, N_REL = 4, REL_EXTENT = 16, N_CONV = 4, VOCAB_PAD = 2;
-    gguf_file f("inkling2", 29);
-    const std::vector<bool> swa = {true, false, true};
+    gguf_file f(spec.loops() ? "inkling2_loop" : "inkling2", 29);
+    const std::vector<bool> &swa = spec.swa;
     f.u32(f.key("context_length"), 2048);
     f.u32(f.key("embedding_length"), EMBD);
     f.u32(f.key("block_count"), N_LAYER_A);
@@ -3113,7 +3251,14 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     f.f32(f.key("attention.log_scale_alpha"), 0.1f);
     f.u32(f.key("attention.sliding_window"), static_cast<uint32_t>(n_swa));
     f.flags(f.key("attention.sliding_window_pattern"), swa);
-    f.u32(f.key("attn_res.block_size"), 2);
+    f.u32(f.key("attn_res.block_size"), static_cast<uint32_t>(spec.block_size));
+    if (spec.loops()) {
+        f.u32(f.key("loop.start"), static_cast<uint32_t>(spec.loop_start));
+        f.u32(f.key("loop.end"), static_cast<uint32_t>(spec.loop_end));
+        f.u32(f.key("loop.count"), spec.loop_count);
+        f.u32(f.key("loop.gate_rank"), tiny_inkling2_spec::LOOP_RANK);
+        f.flag(f.key("loop.varying"), spec.loop_varying);
+    }
     f.u32(f.key("shortconv.l_cache"), N_CONV);
     f.f32(f.key("activation.situ_beta"), 0.2f);
     f.f32(f.key("activation.situ_linear_beta"), 0.3f);
@@ -3174,7 +3319,26 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
         f.random(p + "ffn_gate_up_exps.weight", {EMBD, 2 * FF_EXP, N_EXPERT_A});
         f.random(p + "ffn_down_exps.weight", {FF_EXP, EMBD, N_EXPERT_A});
     }
-    return f.write(prefix);
+    for (int il = spec.loop_start; il < spec.loop_end; ++il) {
+        const std::string p = block(il) + "loop_";
+        f.random(p + "msg_query.weight", {EMBD, tiny_inkling2_spec::LOOP_CTRL}, 0.5f);
+        for (const char *input : {"q", "k", "v", "ffn"}) {
+            const std::string ctrl = p + input + "_ctrl_";
+            f.random(ctrl + "down.weight", {2 * EMBD, tiny_inkling2_spec::LOOP_RANK});
+            f.random(ctrl + "gain.weight", {tiny_inkling2_spec::LOOP_RANK, EMBD}, spec.loop_gain);
+            f.random(ctrl + "forget.weight", {tiny_inkling2_spec::LOOP_RANK, EMBD}, spec.loop_forget);
+        }
+    }
+    return f.write(spec.prefix);
+}
+
+inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-inkling2", int n_swa = 8,
+                                            int embd = 32) {
+    tiny_inkling2_spec spec;
+    spec.prefix = prefix;
+    spec.n_swa = n_swa;
+    spec.embd = embd;
+    return write_tiny_inkling2_gguf(spec);
 }
 
 // An Inkling 2 DSpark draft (llama.cpp's dflash architecture with the DSpark Markov head, b12720, #32218)
@@ -5768,6 +5932,7 @@ class gguf_reader {
     uint32_t u32(const std::string &key) const { return gguf_get_val_u32(in, key_id(key)); }
     std::string str(const std::string &key) const { return gguf_get_val_str(in, key_id(key)); }
     size_t arr_n(const std::string &key) const { return gguf_get_arr_n(in, key_id(key)); }
+    size_t alignment() const { return gguf_get_alignment(in); }
     // the strings of an array key, nothing when the file has no such key
     std::vector<std::string> strings(const std::string &key) const {
         std::vector<std::string> values;

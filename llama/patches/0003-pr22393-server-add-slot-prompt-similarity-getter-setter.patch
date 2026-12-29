@@ -1,5 +1,6 @@
-Upstream PR: ggml-org/llama.cpp#22393 — "server : add slot_prompt_similarity getter/setter"
-https://github.com/ggml-org/llama.cpp/pull/22393
+server: a getter and a setter for the slot prompt similarity
+
+Upstream PR: #22393
 
 Carried locally until the PR is merged upstream. Adds public get/set accessors for the
 server_context `slot_prompt_similarity` field so an embedding/JNI caller can query and tune

@@ -46,6 +46,8 @@ after it (6 instead of -24 with the size check alone).
 Drop-check on every bump: read ggml_gallocr_needs_realloc() in ggml/src/ggml-alloc.c at the new
 tag -- once it walks graph->leafs itself, drop this patch rather than refreshing it.
 
+#28448 (closed as not planned) reports the same reuse by position for the nodes of a graph.
+
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c

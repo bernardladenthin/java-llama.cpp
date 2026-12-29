@@ -1,5 +1,7 @@
 ggml : every gradient the backward pass stores is contiguous
 
+Upstream issue: #36019
+
 The backward of TRANSPOSE and PERMUTE hands its source a transposed or permuted view of its own gradient
 (ggml_compute_backward in ggml/src/ggml.c), and ggml_add_or_set / ggml_acc_or_set / ggml_sub_or_set stored it as
 it came or accumulated into it. Kernels and backward cases that read a gradient assume more than that:

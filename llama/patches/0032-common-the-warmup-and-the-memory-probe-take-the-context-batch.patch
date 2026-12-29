@@ -1,5 +1,7 @@
 common : the warmup and the memory probe take the context's batch
 
+Upstream issue: #34297
+
 common_context_can_seq_rm() (which the server runs for the target and the draft context when it
 loads a model) decodes two tokens in one batch, and the warmup of common_init_from_params() decodes
 up to params.n_batch tokens. A context whose batch holds one token -- -b 1, -c 1 (llama_context caps

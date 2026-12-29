@@ -1,5 +1,7 @@
 mtmd : a video ends after the frames the context can hold
 
+Upstream issue: #34693
+
 mtmd keeps every frame of a video until the prompt is tokenized, and only then does the server compare the
 prompt's tokens with the context: a video of an hour at four frames a second was decoded through ffmpeg and
 held whole -- 14400 frames -- before the request was refused for its length. A request with a long video was

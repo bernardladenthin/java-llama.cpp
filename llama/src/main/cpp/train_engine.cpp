@@ -8,6 +8,7 @@
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
+#include "../src/llama-ext.h" // llama_arch_supports_save
 #include "log.h"
 #include "gguf_file_check.hpp"
 #include "output_file.hpp"
@@ -41,25 +42,32 @@ namespace jllama_train {
 
 namespace {
 
-// The model's trained context (<arch>.context_length) read from its GGUF, 0 when the file cannot be
-// read or carries none: an n_ctx of 0 trains with it, and build_train_params has to know it before
-// the load to make the whole context one ubatch.
-int gguf_context_length(const std::string &path) {
+// What a run has to know of its model before it loads it, read from the GGUF: the architecture, "" when the file
+// cannot be read, and the trained context (<arch>.context_length), 0 when the file carries none -- an n_ctx of 0
+// trains with it, and build_train_params makes the whole context one ubatch.
+struct training_model_info {
+    std::string architecture;
+    int context_length = 0;
+};
+
+training_model_info read_training_model_info(const std::string &path) {
+    training_model_info info;
     std::error_code ec;
     if (path.empty() || !std::filesystem::is_regular_file(std::filesystem::u8path(path), ec)) {
-        return 0; // the load names the file
+        return info; // the load names the file
     }
     gguf_init_params ip{};
     ip.no_alloc = true;
     ip.ctx = nullptr;
     gguf_context *gguf = gguf_init_from_file(path.c_str(), ip);
     if (gguf == nullptr) {
-        return 0;
+        return info;
     }
     int64_t length = 0;
     const int64_t arch = gguf_find_key(gguf, "general.architecture");
     if (arch >= 0 && gguf_get_kv_type(gguf, arch) == GGUF_TYPE_STRING) {
-        const std::string key = std::string(gguf_get_val_str(gguf, arch)) + ".context_length";
+        info.architecture = gguf_get_val_str(gguf, arch);
+        const std::string key = info.architecture + ".context_length";
         const int64_t id = gguf_find_key(gguf, key.c_str());
         if (id >= 0) {
             switch (gguf_get_kv_type(gguf, id)) {
@@ -81,7 +89,8 @@ int gguf_context_length(const std::string &path) {
         }
     }
     gguf_free(gguf);
-    return length > 0 && length <= INT32_MAX ? static_cast<int>(length) : 0;
+    info.context_length = length > 0 && length <= INT32_MAX ? static_cast<int>(length) : 0;
+    return info;
 }
 
 } // namespace
@@ -181,7 +190,15 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         err = "the model " + cfg.model_path + " is no file";
         return false;
     }
-    common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : gguf_context_length(cfg.model_path));
+    const training_model_info model_info = read_training_model_info(cfg.model_path);
+    // llama.cpp's saver asserts on an architecture it cannot write, which ended the process after the training.
+    // An unknown name is refused by the load.
+    const llm_arch arch = llama_arch_from_string(model_info.architecture);
+    if (arch != LLM_ARCH_UNKNOWN && !llama_arch_supports_save(arch)) {
+        err = "cannot train this model: llama.cpp cannot save the architecture " + model_info.architecture;
+        return false;
+    }
+    common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : model_info.context_length);
     // n_ctx 0 is the model's trained context, and the whole context is one micro-batch (K and V are trained
     // only then): a model trained on 32768 positions is one step of 32768 tokens, with memory in proportion
     // to its square, where 6.0.0 trained in windows of 512. Said before anything is loaded (TODO DL8).

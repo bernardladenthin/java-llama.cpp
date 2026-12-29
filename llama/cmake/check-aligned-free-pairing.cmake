@@ -22,9 +22,9 @@
 # *which* pointer goes where), but it is exact for the shape that occurred, costs milliseconds, and
 # fails the configure on any platform rather than only on the machines where the bug is fatal.
 #
-# A failure here means one of three things: the local patch that fixes it was dropped, upstream
-# reintroduced the shape somewhere else, or upstream fixed it in a way that no longer calls
-# ggml_aligned_free in that file. Read the file before changing this check.
+# This project carried the fix as patches/0018 until llama.cpp took it at b13800 (#34909). A failure here means that
+# upstream reintroduced the shape, or releases in a way that no longer calls ggml_aligned_free in that file. Read the
+# file before changing this check.
 
 function(jllama_check_aligned_free_pairing root)
     file(GLOB_RECURSE sources
@@ -52,7 +52,7 @@ function(jllama_check_aligned_free_pairing root)
         string(FIND "${text}" "ggml_aligned_free" has_free)
         if(has_free EQUAL -1)
             list(APPEND offenders "${shown}")
-        # The shape 0018 fixes, in a file that also calls ggml_aligned_free somewhere else: a plain free()
+        # The shape of the AMX buffer (llama.cpp #34909), in a file that also calls ggml_aligned_free somewhere else: a plain free()
         # of a buffer's context (another allocator's free, hbw_free() say, is no plain free) (TODO CM6).
         elseif(text MATCHES "(^|[^_A-Za-z0-9])free[ \t]*\\([ \t]*buffer->context[ \t]*\\)")
             list(APPEND offenders "${shown} (free(buffer->context))")
@@ -66,8 +66,8 @@ function(jllama_check_aligned_free_pairing root)
             "On Windows ggml_aligned_malloc is _aligned_malloc, whose memory MUST be released with "
             "_aligned_free (ggml_aligned_free); plain free() corrupts the process heap and kills it "
             "at cleanup with STATUS_HEAP_CORRUPTION, after the work already succeeded. This is the "
-            "defect llama/patches/0018 fixes -- check whether that patch still applies, or whether "
-            "upstream reintroduced the shape elsewhere. See llama/cmake/check-aligned-free-pairing.cmake.")
+            "defect the AMX buffer had until llama.cpp b13800 (#34909); upstream reintroduced the "
+            "shape. See llama/cmake/check-aligned-free-pairing.cmake.")
     endif()
 
     # a glob that reaches nothing passes vacuously: at b13019 six files use the allocator (ggml.c,

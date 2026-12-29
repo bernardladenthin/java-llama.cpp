@@ -1882,6 +1882,27 @@ TEST(MuseToolCalls, ARequiredCallFollowsOneReasoningMessageAtMostAndSparkNamesIt
     EXPECT_THROW(parse_answer(spark, " to=other<|message|>" + MUSE_CALL), std::runtime_error);
 }
 
+TEST(MuseResponseFormat, Glimmer15IsShownTheSchemaOfTheAnswer) {
+    // b13786 (#35795): Muse Glimmer 1.5's template states the schema of a response_format in the system message, but
+    // the parser never handed it over: the grammar held the answer to a schema the model was not told. Glimmer 1.0's
+    // template has no such sentence, and a request without a schema renders none.
+    const std::string property = "jllama_n";
+    const auto prompt_of = [&](const std::string &file, bool with_schema) {
+        const std::string tmpl = jllama_test::upstream_template(file);
+        EXPECT_FALSE(tmpl.empty()) << file << " is not in the fetched llama.cpp tree";
+        common_chat_templates_inputs inputs = one_user_message({});
+        if (with_schema) {
+            inputs.json_schema = R"({"type":"object","properties":{")" + property + R"(":{"type":"integer"}}})";
+        }
+        const common_chat_params params = apply_inputs(tmpl, "", inputs);
+        EXPECT_EQ(params.grammar.find(property) != std::string::npos, with_schema) << file << ": " << params.grammar;
+        return params.prompt.str();
+    };
+    EXPECT_NE(prompt_of("muse-glimmer-1.5.jinja", true).find(property), std::string::npos);
+    EXPECT_EQ(prompt_of("muse-glimmer.jinja", true).find(property), std::string::npos);
+    EXPECT_EQ(prompt_of("muse-glimmer-1.5.jinja", false).find("json schema"), std::string::npos);
+}
+
 TEST(MuseToolCalls, AnArgumentOfSeveralTypesKeepsTheTypeItsTextHas) {
     // b13691 (#35590): an argument whose schema admits a string and other types was read as a string whatever its
     // text -- null as "null", 42 as "42", an object as its text. A text that is a whole value of one of the other

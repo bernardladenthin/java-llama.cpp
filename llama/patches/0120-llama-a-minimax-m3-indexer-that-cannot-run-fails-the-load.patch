@@ -1,0 +1,53 @@
+llama: a MiniMax M3 indexer that cannot run fails the load
+
+MiniMax M3's sparse attention (src/models/minimax-m3.cpp, llm_graph_input_msa) ranks blocks of positions with an
+indexer whose hyperparameters were read unchecked, so a damaged GGUF, or one --override-kv away from a good one, ended
+the process -- the JVM, for LlamaModel -- at its load or later:
+
+- attention.indexer.block_size 0 was a GGML_ASSERT while the hyperparameters were read. The positions are padded to
+  whole blocks with GGML_PAD, a bit mask, which is right for a power of two only: with blocks of 3 or 6 the 256th
+  position had no block, so the model answered short prompts and the first one that long ended the process; blocks of
+  100000 did at the load, and a value above INT32_MAX is a negative int there.
+- attention.indexer.top_k above INT32_MAX is a negative number of blocks (a segmentation fault, or a std::bad_alloc without
+  a name).
+- attention.indexer.head_count other than the layer's key heads failed "MSA: one indexer head per GQA group" when the
+  first graph was built.
+
+load_arch_hparams() throws naming the key, which the load reports as "error loading model hyperparameters: ...".
+
+Guard in java-llama.cpp's src/test/cpp/: CApiMiniMaxM3.AnIndexerLlamaCppDoesNotRunFailsTheLoadByName (test_c_api.cpp:
+generated MiniMax M3.1 files; without the patch the first one ends the test process).
+
+Drop-check on every bump: read load_arch_hparams() of src/models/minimax-m3.cpp -- once such a file is refused at load
+(and the padding is no bit mask, or the block size is checked), drop the patch.
+
+diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
+index 246c597d5..f314e3cad 100644
+--- a/src/models/minimax-m3.cpp
++++ b/src/models/minimax-m3.cpp
+@@ -40,7 +40,24 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
+         /*.local        =*/ (int) hparams.indexer_local_blocks,
+     };
+ 
+-    GGML_ASSERT(hparams.indexer_block_size > 0); // avoid div by zero
++    // The graph pads the positions to whole blocks with a bit mask, counts in int, and gives each key head one query
++    // head of the indexer: any other file ends the process, some with the first long prompt (llama/patches/0120).
++    const auto refuse = [&](llm_kv kv, uint32_t value, const std::string & why) {
++        throw std::runtime_error(format("%s: %u %s", ml.llm_kv(kv).c_str(), value, why.c_str()));
++    };
++    if (hparams.indexer_block_size == 0 || hparams.indexer_block_size > INT32_MAX ||
++        (hparams.indexer_block_size & (hparams.indexer_block_size - 1)) != 0) {
++        refuse(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE, hparams.indexer_block_size, "is no power of two below 2^31");
++    }
++    if (hparams.indexer_top_k > INT32_MAX) {
++        refuse(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k, "is out of range");
++    }
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (hparams.is_indexer_full(il) && hparams.n_head_kv(il) != hparams.indexer_n_head) {
++            refuse(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head,
++                   format("does not match the %u key heads of layer %u", hparams.n_head_kv(il), il));
++        }
++    }
+ 
+     switch (hparams.n_layer()) {
+         case 60: type = LLM_TYPE_428B_A23B; break;

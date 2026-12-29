@@ -1,5 +1,7 @@
 common : an allOf merges its strings and arrays and refuses a contradiction
 
+Upstream issue: #31805
+
 The JSON schema converter (common/json-schema-to-grammar.cpp) merged the parts of an allOf only when
 every part was a number, and fell back to the grammar of an empty object otherwise: a string between two
 and five characters (`{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`)

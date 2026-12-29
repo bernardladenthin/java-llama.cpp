@@ -1,0 +1,29 @@
+llama: a quantized file names no alignment it does not have
+
+A GGUF may name the alignment of its tensor data (general.alignment, a power of two; 32 without the key), and the reader
+looks for every tensor at a multiple of it. llama_model_quantize_impl() (src/llama-quant.cpp) copies the metadata of the
+input, that key included, and pads its output to the default: gguf takes the alignment only from a file it reads, not from
+gguf_set_kv(). A model of another alignment therefore quantized without an error into a file nothing loads ("tensor
+'output_norm.weight' has offset 8704, expected 12288").
+
+The key is left out of the output, which has the default alignment.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiShard.AModelWithAnAlignmentOfItsOwnLoadsWholeSplitAndQuantized
+(test_c_api.cpp: a page-aligned file, whole and split; the quantized file does not load without the patch).
+
+Drop-check on every bump: read the metadata copy of llama_model_quantize_impl() -- once the output is padded to the
+alignment it names, or the key is dropped, drop the patch.
+
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -3515,6 +3515,9 @@
+     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
+ 
++    // The output is padded to the default alignment, whatever the input's was (llama/patches/0121)
++    gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_ALIGNMENT).c_str());
++
+     if (params->kv_overrides) {
+         for (const llama_model_kv_override * kvo = params->kv_overrides; kvo->key[0] != 0; ++kvo) {
+             if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_FLOAT) {

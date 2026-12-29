@@ -351,9 +351,31 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13795-b13800 bump (2026-12-29)**: K-EXAONE runs on generated files only, never on the real 236B model, so
+  neither its MTP block's gain nor the converter's tensors are checked against it; an MTP sidecar (the block alone, `-md`)
+  is not possible for it, since the loader wants the trunk's output norm and the converter has no `--mtp` for it. The
+  AMX fix that replaced `patches/0018` (#34909) was not run on an AMX machine; it is the line the patch had.
+- **From the b13794-b13795 bump (2026-12-29)**: Microsoft's BitNet b1.58 2B4T runs on generated files only, never on the
+  real model, and nothing holds the ternary weights its converter writes.
+- **llama.cpp issues found while linking the patches (2026-12-29)**: #36027 also reports a JSON schema count above
+  `INT32_MAX` that wraps (`"maxLength": 4294967296` becomes 0), which `patches/0042` does not cover. The author of #36019
+  (OpenELM's fine-tuning, `patches/0049`) plans a pull request: check on the next bumps whether it lets the patch go.
+- **From the b13792-b13794 bump (2026-12-29)**: not measured on a GPU -- the 16-byte vector paths of CUDA's
+  `DSV4_HC_PRE` / `DSV4_HC_POST` for prompts of 32 tokens or more (#36036; DeepSeek-V4, Qwen4 Exp). The CPU's ops are
+  held by `test_dsv4_hc.cpp`.
+- **From the b13791-b13792 bump (2026-12-29)**: not measured on a GPU -- OpenCL's flash attention on an Intel GPU with a
+  context of 2048 or more (#36129), whose split kernel now runs in work groups of 32; before, it needed subgroups the
+  program was not told to use. `inkling2_loop` runs on generated files only: no reference implementation holds what a
+  message of the pass before adds, only that each of its tensors is read and that a loop whose controllers add nothing is
+  the plain decoder.
+- **From the b13762-b13791 bump (2026-12-28)**: not measured on a GPU -- Vulkan's fusion of the ops after a matrix product
+  (#35040), its host buffers per device (#35935) and the faster delta net on Xe2 (#35987), the tuned flash attention on
+  Metal (#34978), and the 16-column flash attention kernel CUDA no longer takes on Volta (#36106), whose architecture
+  (`70`) is not in our CUDA list. cpp-httplib's keep-alive parking (on by default since 0.73.0) stays off in the server,
+  because its task queue names no thread count; once upstream turns it on, the stop cases of `CApiServer` run through it.
 - **From the b13761-b13762 bump (2026-12-28)**: the MiniCPM projectors run on generated files only, never on a real
   model, and no test compares the positions of a tiled picture (`mtmd_canvas_decoder_pos`) with MiniCPM's own code; its
-  overview with two tokens on one cell (a very wide or tall picture) and a video are not reached either.
+  overview with two tokens on one cell and a video are not reached either (nine tiles in a row or a column are).
 - **From the b13753-b13761 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
   configured per GPU generation (#36068), CUDA's pipelined matrix kernel for Q4_K, Q5_K and IQ4_XS experts on Blackwell
   (#34310; it needs a mean of 8 tokens per expert), CUDA's few-row kernel for FP8 E4M3 experts (#35548), and the MoE
@@ -362,10 +384,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
   BF16 (#35361; a loopback RPC server holds the answers, not the speed), the text after a picture without new
   allocations (#36083; a test counts the reservations), and SYCL's chunked gated delta net for long prompts (#35005,
   `GGML_SYCL_GDN_CHUNKED`, on by default), its convolution fusion over a cached state (#35866) and its deterministic
-  oneDNN matmuls (#35259). BF16 of `inkling2-loop` is not reached by a test: no generator writes that architecture. And
-  a MiniMax M3 file with `attention.indexer.block_size` 0 ends the process at a `GGML_ASSERT` of its load, as one whose
-  indexer head count is not its key head count does when the first graph is built; `patches/0118` shows how a load refuses
-  such a file by name.
+  oneDNN matmuls (#35259).
 - **From the b13723-b13735 bump (2026-12-27)**: not measured on a GPU -- BF16 activations (`ModelParameters.setActType`,
   #33975; a loopback RPC server holds the answers, not the speed or the memory), CUDA's kernels for matrices with few
   rows (#36014) and the strided batched GEMM (#35989), Vulkan's integer dot products for IQ2_XXS, IQ2_XS, IQ2_S,
@@ -642,11 +661,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
     unnoticed. A Windows port, with a worker that records its argv, would hold it: `/service/spawn` with a `cwd`
     `d-ä-日` and `-m modell-日.gguf` answers the model `modell-日`, and the worker gets the UTF-8 path. It needs
     AF_UNIX on the runner, which is not checked.
-  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** llama.cpp cannot save the architecture
-    (`llama_arch_supports_save` false, and `llama_model_save_to_file` asserts on it); the trainer refuses NemoChonk
-    today before its first step (`GATED_DELTA_NET` has no backward pass), but once ggml differentiates every op of its
-    graph the trainer would end the process at the save -- it should ask whether the architecture can be written
-    before it trains, which llama.h does not expose. No `CApiWeightScales` row: the generator draws the attention at
+  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** No `CApiWeightScales` row: the generator draws the attention at
     scales of its own, without the helper that writes a `<matrix>.scale`. The indexer's cache in a slot file is held
     only by the restore answering as the cached prompt, not by a revert. The generator always writes the MTP block's
     `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
@@ -1366,7 +1381,7 @@ because each is a design decision in code this project does not own. And say pla
 downstream instead (the opt-in, the non-aborting registration, the `-w` on `ggml-hip`), so a
 maintainer can see what a merged change would let this project delete.
 
-`docs/patches.md` lists the patches carried today (95 on 2026-12-18); the list below names the ones
+`docs/patches.md` lists the patches carried today, with the llama.cpp issues that report the same problem; the list below names the ones
 reviewed for submission. Each accepted upstream change deletes a patch from the
 bump checklist once the pin is bumped past it.
 
@@ -1374,10 +1389,7 @@ bump checklist once the pin is bumped past it.
   `llama_server`), `0007` (`llama_server_attach`), `0008` (`llama_server_set_worker_command`), `0014` (`common_log_set_callback`), `0015`
   (stoppable server, `ggml_backend_rpc_server_port`, a failed registration reported as an error,
   transport fixes), `0017` (x86 prefetch helper),
-  **`0018`** (the AMX buffer released with `free()` instead of `ggml_aligned_free` -- one line, with
-  the 6/6-against-0/6 measurement in its header and a configure-time guard that is red without it;
-  the clearest submission of the set, since the defect reproduces on any AMX machine and the fix
-  copies the line `ggml-backend.cpp` already has), `0020` (validate leaf allocations before
+  `0020` (validate leaf allocations before
   reusing a graph allocation), `0021` (a slot file carries the LoRA config its state was computed with; its earlier halves
   went upstream as #30367 at b12416 and #32434 at b12498), `0022` (batch an expert's tokens
   through gemm in the repack `MUL_MAT_ID` and hand its work out dynamically -- submitted **without**

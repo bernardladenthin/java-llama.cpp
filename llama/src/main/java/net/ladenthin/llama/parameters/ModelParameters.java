@@ -341,6 +341,8 @@ public final class ModelParameters extends CliParameters {
      * Use the full-size SWA KV cache so the sliding-window layers' KV is reusable across requests
      * (restores prompt-prefix cache reuse with {@link #setCacheReuse(int)}); costs ~2x SWA-layer
      * KV RAM. Off by default; only beneficial for multi-request sessions sharing a prompt prefix.
+     * A saved slot then holds the whole prompt instead of its last window, so a restored slot can also
+     * go back further than the window.
      *
      * @return this builder
      */

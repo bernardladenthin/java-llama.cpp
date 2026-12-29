@@ -1,48 +1,43 @@
 cpp-httplib : the read of a request ends when the server stops
 
 The server serves a connection on a worker of its thread pool (Server::process_and_close_socket ->
-detail::process_server_socket in vendor/cpp-httplib/httplib.cpp, and process_server_socket_ssl for TLS), which
-reads the request with the server's read timeout -- llama-server's --timeout, 3600 s by default -- and
-Server::stop() closes only the listening socket, while llama-server's HTTP stop (server_http_context::join) shuts
-the thread pool down, which joins the workers. A client that connected and sent the start of a request header,
-and then nothing, held the stop of the server for the whole read timeout: measured, the worker sits in poll()
-with a timeout of 3600000 ms under read_headers(). cpp-httplib has the means to end such a read
-(Stream::set_read_interrupt: select_until then waits in slices of 100 ms and gives up once the predicate holds),
-and its client uses it for the client's own stop; the server's streams never set it.
+KeepAliveConnection::serve_on in vendor/cpp-httplib/httplib.cpp, over a SocketStream or, for TLS, an
+SSLSocketStream), which reads the request with the server's read timeout -- llama-server's --timeout, 3600 s by
+default -- and Server::stop() closes only the listening socket, while llama-server's HTTP stop
+(server_http_context::join) shuts the thread pool down, which joins the workers. A client that connected and sent
+the start of a request header, and then nothing, held the stop of the server for the whole read timeout: measured,
+the worker sits in poll() with a timeout of 3600000 ms under read_headers(). cpp-httplib has the means to end such a
+read (Stream::set_read_interrupt: select_until then waits in slices of 100 ms and gives up once the predicate
+holds), and its client uses it for the client's own stop; the server's streams never set it.
 
-process_server_socket() and process_server_socket_ssl() now set the stream's read interrupt to the listening
-socket being gone (what Server::is_stopping() reads): a read of a request ends within 100 ms of a stop, and the
-connection closes. The keep-alive parking path (KeepAliveConnection::serve_on, used with set_keep_alive_parking,
-which llama-server does not turn on) is left as it is.
+serve_on(), the one place every connection of a server is served at, plain or TLS, with keep-alive parking or
+without, now sets the stream's read interrupt to the server's stop (Server::is_stopping()): a read of a request ends
+within 100 ms of a stop, and the connection closes.
+
+Until b13762 (cpp-httplib 0.72.0) the patch sat in detail::process_server_socket() and process_server_socket_ssl().
+Since 0.73.0 (b13763) nobody calls these two: the patch still applied and did nothing.
 
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp (POSIX, each scenario in a child process with a deadline):
 CApiServer.AStopDoesNotWaitForAClientThatSentHalfAHeader (a client sends half a header, then the stop of a
 classic and of an attached server) and CApiServer.AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody
 (--ssl-key-file / --ssl-cert-file with a certificate from the openssl command, a client sends 10 of the 100 bytes
-of its body). Each waited more than 20 s without its hunk.
+of its body). Each waited more than 20 s without the patch.
 
-Drop-check on every bump: read process_server_socket() in vendor/cpp-httplib/httplib.cpp -- once a server read
-observes the stop, drop the patch.
+Drop-check on every bump: read KeepAliveConnection::serve_on() in vendor/cpp-httplib/httplib.cpp and who calls it --
+once a server read observes the stop, drop the patch; when connections are served elsewhere, move it there (it
+applies and does nothing otherwise, which only the guards see).
 
 diff --git a/vendor/cpp-httplib/httplib.cpp b/vendor/cpp-httplib/httplib.cpp
 --- a/vendor/cpp-httplib/httplib.cpp
 +++ b/vendor/cpp-httplib/httplib.cpp
-@@ -2142,6 +2142,10 @@
-   // the next, pipelined request.
-   SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
-                     write_timeout_sec, write_timeout_usec);
-+  // A read of a request ends when the server stops, as the client's read ends
-+  // on its stop: a client that sent half a header held this worker, and so
-+  // stop() and the thread pool's shutdown, for the whole read timeout.
-+  strm.set_read_interrupt([&svr_sock]() { return svr_sock == INVALID_SOCKET; });
-   size_t served = 0;
-   return process_server_socket_core(
-       strm, served, keep_alive_max_count,
-@@ -6504,6 +6508,7 @@
-   // of a pipelined request, which keep_alive() cannot see on the socket.
-   SSLSocketStream strm(sock, session, read_timeout_sec, read_timeout_usec,
-                        write_timeout_sec, write_timeout_usec);
-+  strm.set_read_interrupt([&svr_sock]() { return svr_sock == INVALID_SOCKET; });
-   size_t served = 0;
-   return process_server_socket_core(
-       strm, served, keep_alive_max_count,
+@@ -9637,6 +9637,10 @@ struct Server::KeepAliveConnection {
+   template <typename S>
+   bool serve_on(S &strm,
+                 const std::function<void(Request &)> &setup_request = nullptr) {
++    // A read of a request ends when the server stops, as the client's read ends
++    // on its stop: a client that sent half a header held this worker, and so
++    // stop() and the thread pool's shutdown, for the whole read timeout.
++    strm.set_read_interrupt([this]() { return svr.is_stopping(); });
+     return detail::process_server_socket_core(
+         strm, served, svr.keep_alive_max_count_,
+         [this]() { return wait_for_next_request(); },

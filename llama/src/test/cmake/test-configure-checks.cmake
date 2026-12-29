@@ -127,7 +127,7 @@ write_tree(prefetch_elsewhere "${QUANTS}" GOOD_CALLS "${HELPER}" HELPER_TEXT
     "ggml/src/ggml-cpu/arch/x86/repack.cpp" BARE_CALL)
 expect(prefetch_elsewhere check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL "repack.cpp")
 
-# --- aligned-free pairing (patches/0018) -------------------------------------------------------------------
+# --- aligned-free pairing (llama.cpp #34909) -------------------------------------------------------------------
 set(PAIRED "void *p = ggml_aligned_malloc(64);\nggml_aligned_free(p, 64);\n")
 # another allocator's free of a buffer context is no concern of the check
 set(HBW "hbw_free(buffer->context);\n")

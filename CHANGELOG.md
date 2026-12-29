@@ -808,6 +808,38 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13800** (from b13795, five upstream commits). K-EXAONE drafts with its own MTP block
+  (`--spec-type draft-mtp`, `SpecType.DRAFT_MTP`), and a chat template may `join` items of any type. llama.cpp frees the
+  AMX weight buffer correctly on Windows itself now, so `patches/0018` is gone. A model with several MTP blocks of an
+  architecture for which llama.cpp runs one -- K-EXAONE, GLM, DeepSeek, Qwen3.5 and others -- fails its load by name when it is asked
+  to draft, where it ended the process (`patches/0122`). Tests: `CApiExaoneMoe`, `CApiMtp`, `CApiTemplate`.
+- **llama.cpp b13795** (from b13794, one upstream commit; the patch series applies unchanged). Microsoft's BitNet b1.58
+  2B4T runs with the squared ReLU of its feed-forward (#36177), which its file names; every BitNet ran SiLU before. Tests:
+  `CApiBitNet`, over a BitNet the test generator writes now.
+- **Fine-tuning a model llama.cpp cannot save is refused before the training** (BitNet, NemoChonk, GLM-5.4, Gemma 3n, ...):
+  the trainer saved after its last epoch, where llama.cpp ended the process.
+- **`docs/patches.md` is a short page:** one line per patch in a table per area, with links to the patch, to llama.cpp's
+  own issue about the problem and to the changes the patch refers to. It is still generated from the patch headers; the
+  new `AGENTS.md` holds the rule that it stays current.
+- **llama.cpp b13794** (from b13792, two upstream commits; the patch series applies unchanged). The CUDA module runs
+  DeepSeek-V4's and Qwen4 Exp's residual streams faster for prompts of 32 tokens or more (#36036; not measured). llama.cpp's
+  converter names the alignment of the tensors in every file of a split model (#36147). And a model whose file names an
+  alignment of its own is quantized into a file that loads (`patches/0121`): `LlamaQuantizer` reported success for a
+  file no loader could read. Test: `CApiShard.AModelWithAnAlignmentOfItsOwnLoadsWholeSplitAndQuantized`.
+- **llama.cpp b13792** (from b13791, one upstream commit; the patch series applies unchanged). The OpenCL module's flash
+  attention on an Intel GPU works with a context of 2048 or more (#36129; not measured). And a MiniMax M3 GGUF whose sparse
+  attention llama.cpp cannot run -- another number of indexer heads than key heads, blocks that are no power of two, a
+  block count out of range -- fails its load by the key's name instead of ending the process (`patches/0120`). Tests:
+  `CApiInkling2Loop`, over the looped Inkling 2 the test generator writes now, `CApiMiniMaxM3`, `CApiActType` and
+  `CApiMiniCpmVision`, and a row of `CApiEveryTensor`.
+- **llama.cpp b13791** (from b13762, 29 upstream commits). With `enableSwaFull()` a saved slot of a model with a sliding
+  attention window holds the whole prompt, so a restored slot can go back further than the window (#34469). A context shift
+  no longer scales the cached keys once more on a model with YaRN or an attention factor of its own, whose answers got
+  worse with every shift (#36012). An edited last message of a Ministral 3 chat reuses the conversation before it on a
+  model that keeps context checkpoints (#35511), and Muse Glimmer 1.5 is told the schema of a `response_format` (#35795).
+  cpp-httplib 0.73.0 serves its connections through other code, where our fix for a server stop that waits for a client
+  with half a request did nothing any more; `patches/0058` moved with it. Tests: `KvShift`, `CApiSlotFiles`,
+  `CApiChatCheckpoints`, `MuseResponseFormat`, the stop cases of `CApiServer`.
 - **llama.cpp b13762** (from b13761, one upstream commit; the patch series applies unchanged). MiniCPM-o 5.5 (text and
   pictures, #35686): its projector loads like MiniCPM-V 4.7's, with nothing to set on the Java side. llama.cpp's
   converter leaves out the model's hearing and speech. Tests: `CApiMiniCpmVision`, over a projector the test generator
