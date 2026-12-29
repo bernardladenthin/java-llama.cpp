@@ -5620,6 +5620,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"minimax_m3", spec(tiny_model_spec::minimax_m3("jllama-c-api-every-tensor-minimax-m3"))},
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
         {"exaone_moe", spec(tiny_model_spec::exaone_moe(8, "jllama-c-api-every-tensor-exaone-moe", 1))},
+        {"spark2_5", spec(tiny_model_spec::spark2_5(8, "jllama-c-api-every-tensor-spark2-5"))},
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
         {"inkling2_loop",
@@ -5872,7 +5873,8 @@ INSTANTIATE_TEST_SUITE_P(
                       sweep_case{"llama4"}, sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
                       sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"},
                       sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"},
-                      sweep_case{"inkling2_loop"}, sweep_case{"bitnet"}, sweep_case{"exaone_moe"}),
+                      sweep_case{"inkling2_loop"}, sweep_case{"bitnet"}, sweep_case{"exaone_moe"},
+                      sweep_case{"spark2_5"}),
     sweep_case_name);
 
 namespace {
@@ -6240,6 +6242,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::qwen35moe("jllama-c-api-scales-qwen35moe"));
     expect_weight_scales_applied(tiny_model_spec::minimax_m3("jllama-c-api-scales-minimax-m3"));
     expect_weight_scales_applied(tiny_model_spec::exaone_moe(8, "jllama-c-api-scales-exaone-moe"));
+    expect_weight_scales_applied(tiny_model_spec::spark2_5(8, "jllama-c-api-scales-spark2-5"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -9909,53 +9912,73 @@ json answer_with_attention_silenced(const std::string &path, const std::string &
 }
 } // namespace
 
+namespace {
+// One change to what a layer type rotates with: read by the full-attention layers (`global`) or by the sliding-window
+// ones.
+struct rope_change {
+    const char *name;
+    bool global;
+    std::function<void(tiny_model_spec &)> apply;
+};
+
+// Each of the `changes` to the model `reference` writes reaches the layers of its type and no others: with the
+// attention of the other type's layers silenced it changes the answer, with that of its own silenced it does not. The
+// layer types are the spec's swa_pattern.
+void expect_each_layer_type_reads_its_own_rope(const tiny_model_spec &reference,
+                                               const std::vector<rope_change> &changes) {
+    std::set<int> layers[2]; // by swa_pattern: full attention, sliding window
+    for (size_t il = 0; il < reference.swa_pattern.size(); ++il) {
+        layers[reference.swa_pattern[il] != 0 ? 1 : 0].insert(static_cast<int>(il));
+    }
+    const std::set<int> &full = layers[0], &sliding = layers[1];
+    const auto answer = [](const tiny_model_spec &spec, const std::set<int> &silenced) {
+        const std::string path = write_tiny_llama_gguf(spec);
+        const json result = answer_with_attention_silenced(path, spec.prefix + "-quiet", silenced);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return result;
+    };
+    const json only_sliding = answer(reference, full);
+    const json only_full = answer(reference, sliding);
+    ASSERT_TRUE(only_sliding.contains("completion_probabilities"));
+    ASSERT_TRUE(only_full.contains("completion_probabilities"));
+    for (const rope_change &change : changes) {
+        SCOPED_TRACE(change.name);
+        tiny_model_spec spec = reference;
+        change.apply(spec);
+        const double sliding_change = largest_logprob_difference(only_sliding, answer(spec, full));
+        const double full_change = largest_logprob_difference(only_full, answer(spec, sliding));
+        EXPECT_GT(change.global ? full_change : sliding_change, 1e-3) << "the layers it is for do not read it";
+        EXPECT_EQ(change.global ? sliding_change : full_change, 0.0) << "the layers of the other type read it";
+    }
+}
+
+// The bases of the two layer types, rope.freq_base and rope.freq_base_swa.
+std::vector<std::pair<std::string, float>> rope_bases(float global, float sliding) {
+    return {{"rope.freq_base", global}, {"rope.freq_base_swa", sliding}};
+}
+
+// The two changes of a base that expect_each_layer_type_reads_its_own_rope takes for a reference of
+// rope_bases(1e6f, 1e4f).
+std::vector<rope_change> other_rope_bases() {
+    return {{"another global base", true, [](tiny_model_spec &spec) { spec.extra_f32 = rope_bases(5e4f, 1e4f); }},
+            {"another sliding-window base", false,
+             [](tiny_model_spec &spec) { spec.extra_f32 = rope_bases(1e6f, 100.0f); }}};
+}
+} // namespace
+
 TEST(CApiGemma4, EachLayerTypeRotatesWithItsOwnBaseAndTheFactorsReachTheFullLayersOnly) {
     // TODO GN3: the generator's Gemma 4 had one RoPE base for both layer types and frequency factors of
     // ones, so a sliding-window layer rotating with the global base, or the factors reaching the wrong layers,
     // changed nothing. Now the bases are 1e6 (rope.freq_base, the full-attention layers) and 1e4
     // (rope.freq_base_swa), and rope_freqs rotates the first two of four pairs and leaves the others at 1e30,
-    // as the converter writes a partial rotation. With the full-attention layers silenced (their attention
-    // output projection zero) only the sliding-window base may change the answer; with the sliding-window
-    // layers silenced only the global base and the factors may.
-    struct variant {
-        const char *name;
-        float base;
-        float base_swa;
-        int rotated;
-    };
-    const variant reference = {"reference", 1e6f, 1e4f, 2};
-    const variant others[] = {{"another global base", 5e4f, 1e4f, 2},
-                              {"another sliding-window base", 1e6f, 100.0f, 2},
-                              {"every pair rotated", 1e6f, 1e4f, -1}};
-    const auto answer = [](const variant &v, const std::set<int> &silenced) {
-        tiny_model_spec spec = tiny_model_spec::gemma4(8, "jllama-c-api-gemma4-rope");
-        spec.extra_f32 = {{"rope.freq_base", v.base}, {"rope.freq_base_swa", v.base_swa}};
-        spec.rope_freqs_rotated = v.rotated;
-        const std::string path = write_tiny_llama_gguf(spec);
-        const json result = answer_with_attention_silenced(path, "jllama-c-api-gemma4-rope-quiet", silenced);
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-        return result;
-    };
-    const std::set<int> full = {1, 3}; // swa_pattern 1, 0, 1, 0
-    const std::set<int> sliding = {0, 2};
-    const json only_sliding = answer(reference, full);
-    const json only_full = answer(reference, sliding);
-    ASSERT_TRUE(only_sliding.contains("completion_probabilities"));
-    ASSERT_TRUE(only_full.contains("completion_probabilities"));
-    for (const variant &v : others) {
-        SCOPED_TRACE(v.name);
-        const double sliding_change = largest_logprob_difference(only_sliding, answer(v, full));
-        const double full_change = largest_logprob_difference(only_full, answer(v, sliding));
-        const bool global = v.base != reference.base || v.rotated != reference.rotated;
-        if (global) {
-            EXPECT_EQ(sliding_change, 0.0) << "the sliding-window layers read the global base or the factors";
-            EXPECT_GT(full_change, 1e-3) << "the full-attention layers do not read it";
-        } else {
-            EXPECT_GT(sliding_change, 1e-3) << "the sliding-window layers do not read their base";
-            EXPECT_EQ(full_change, 0.0) << "the full-attention layers read the sliding-window base";
-        }
-    }
+    // as the converter writes a partial rotation.
+    tiny_model_spec spec = tiny_model_spec::gemma4(8, "jllama-c-api-gemma4-rope");
+    spec.extra_f32 = rope_bases(1e6f, 1e4f);
+    spec.rope_freqs_rotated = 2;
+    std::vector<rope_change> changes = other_rope_bases();
+    changes.push_back({"every pair rotated", true, [](tiny_model_spec &s) { s.rope_freqs_rotated = -1; }});
+    expect_each_layer_type_reads_its_own_rope(spec, changes);
 }
 
 // Gemma 4 through the server (b12588, #32342). The server decodes the slots that are busy at the same
@@ -11283,6 +11306,56 @@ TEST(CApiMiniMaxM3, TheQuantizerKeepsTheIndexerInF32) {
     ASSERT_FALSE(path.empty());
     expect_q8_0_except(path, {"blk.0.attn_q.weight", "blk.1.attn_output.weight", "blk.2.ffn_up_exps.weight"},
                        {"blk.1.indexer.q_proj.weight", "blk.1.indexer.k_proj.weight", "blk.2.indexer.q_proj.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// Spark-X2.5 and X2.6 (arch "spark2_5", tiny_model_spec::spark2_5): sliding-window and full-attention layers with a
+// base of their own and a sigmoid gate per head. No model of the CI set has the architecture; its cases are coverage of
+// it unless a comment names a red check.
+TEST(CApiSpark, ASparkModelAnswersAndRestoresItsSlotFromACheckpoint) {
+    expect_answers_and_restores_from_a_checkpoint(tiny_model_spec::spark2_5(8, "jllama-c-api-spark"), true);
+}
+
+TEST(CApiSpark, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::spark2_5(8, "jllama-c-api-spark-ub"));
+    ASSERT_FALSE(path.empty());
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint on a long wall, how are you", 6), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSpark, TheSlidingWindowLimitsWhatItsLayersSee) {
+    expect_the_window_limits_what_the_layers_see(tiny_model_spec::spark2_5(4, "jllama-c-api-spark-w4"),
+                                                 tiny_model_spec::spark2_5(512, "jllama-c-api-spark-w512"));
+}
+
+TEST(CApiSpark, TwoSlotsAtOnceAnswerAsEachAlone) {
+    expect_two_slots_alike_in_both_caches(tiny_model_spec::spark2_5(8, "jllama-c-api-spark-slots"));
+}
+
+TEST(CApiSpark, EachLayerTypeRotatesWithItsOwnBase) {
+    tiny_model_spec spec = tiny_model_spec::spark2_5(8, "jllama-c-api-spark-rope");
+    spec.extra_f32 = rope_bases(1e6f, 1e4f);
+    expect_each_layer_type_reads_its_own_rope(spec, other_rope_bases());
+}
+
+TEST(CApiSpark, TheTemplateOfX26TakesTwoLevelsOfReasoningEffort) {
+    // b13801 (#35863) ships Spark-X2.6's template, which names the thinking effort in its system prompt and knows two
+    // levels, high by default; another one is the caller's fault, naming the levels the template supports.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-spark-template");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, jllama_test::upstream_template("Spark2.6.jinja"));
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    for (const char *level : {"low", "high"}) {
+        const std::string prompt = rendered(model, effort_request(level).dump());
+        EXPECT_NE(prompt.find(std::string("thinking_effort=") + level), std::string::npos) << prompt;
+    }
+    Owned refused;
+    EXPECT_EQ(jllama_apply_template(model, effort_request("medium").dump().c_str(), &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("low"), std::string::npos) << jllama_last_error();
+    jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -30499,6 +30572,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"minimax_m3", tiny_model_spec::minimax_m3("jllama-c-api-train-minimax-m3"), "SWIGLU_OAI"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"exaone_moe", tiny_model_spec::exaone_moe(8, "jllama-c-api-train-exaone-moe"), "MUL_MAT_ID"},
+        // the exact GELU gate of its feed-forward
+        {"spark2_5", tiny_model_spec::spark2_5(8, "jllama-c-api-train-spark2-5"), "GEGLU_ERF"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
         {"llama4", tiny_model_spec::llama4("jllama-c-api-train-llama4"), "MUL_MAT_ID"},

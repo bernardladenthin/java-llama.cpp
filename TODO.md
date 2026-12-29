@@ -351,6 +351,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13800-b13801 bump (2026-12-29)**: Spark-X2.5 and X2.6 run on generated files only, never on a real model.
 - **From the b13795-b13800 bump (2026-12-29)**: K-EXAONE runs on generated files only, never on the real 236B model, so
   neither its MTP block's gain nor the converter's tensors are checked against it; an MTP sidecar (the block alone, `-md`)
   is not possible for it, since the loader wants the trunk's output norm and the converter has no `--mtp` for it. The
