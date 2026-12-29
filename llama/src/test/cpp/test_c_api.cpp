@@ -2546,6 +2546,24 @@ TEST(CApiTemplate, JoinTakesItemsOfAnyType) {
               "x|on, True, None, 2|a ; 1 ; 1.5 ; True ; None ; [1, 'x'] ; (1, 'x') ; {'k': 1} ;  ; b");
 }
 
+TEST(CApiTemplate, LoopChangedTellsWhetherItsArgumentsAreThoseOfTheCallBefore) {
+    // Jinja of b13805 (#36206): a template asks loop.changed(...) where a turn's role or a value differs from the one
+    // before; the call failed the render until then. A loop's calls share one memory, a nested loop starts with none
+    // each time it runs, and a call without arguments is one of its own. The expectation is what jinja2 3.1.6 renders.
+    const std::string tmpl =
+        "{%- for m in messages -%}{%- if loop.changed(m.role) -%}<{{ m.role }}>{%- endif -%}{{ m.content }}"
+        "{%- endfor -%}"
+        "|{%- for i in [1, 1] -%}{%- for j in [3, 3] -%}{%- if loop.changed(j) -%}{{ i }}{{ j }}{%- endif -%}"
+        "{%- endfor -%}{%- endfor -%}"
+        "|{%- for i in [none, none, 'a', ['a'], ['a']] -%}{{ loop.changed(i) }} {% endfor -%}"
+        "|{%- for i in [1, 2, 2] -%}{{ loop.changed() }} {{ loop.changed(i, 'x') }} {% endfor -%}|";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-changed", tmpl,
+                                   R"({"messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},)"
+                                   R"({"role":"user","content":"b"},{"role":"assistant","content":"c"},)"
+                                   R"({"role":"user","content":"d"}]})"),
+              "<system>s<user>ab<assistant>c<user>d|1313|True False True True False |True True True True True True |");
+}
+
 TEST(CApiTemplate, CapitalizeAndTitleTreatAConcatenatedStringAsOne) {
     // Jinja of b13749 (#36066): a string put together from parts keeps them apart (the user's text is marked), and
     // capitalize and title started anew in each part. The expectation is what jinja2 3.1.6 renders.
