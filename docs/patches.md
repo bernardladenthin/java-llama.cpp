@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**104 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**105 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -126,6 +126,7 @@ match a binary to this page.
 | 0118 | [`0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-load.patch`](#0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-loadpatch) | llama: an indexer key length that is no multiple of 64 fails the load | 1 | 1 |
 | 0119 | [`0119-common-a-host-can-observe-the-errors-its-thread-logs.patch`](#0119-common-a-host-can-observe-the-errors-its-thread-logspatch) | common: a host can observe the errors its thread logs | 2 | 4 |
 | 0120 | [`0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-load.patch`](#0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-loadpatch) | llama: a MiniMax M3 indexer that cannot run fails the load | 1 | 1 |
+| 0121 | [`0121-llama-a-quantized-file-names-no-alignment-it-does-not-have.patch`](#0121-llama-a-quantized-file-names-no-alignment-it-does-not-havepatch) | llama: a quantized file names no alignment it does not have | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -4231,4 +4232,28 @@ generated MiniMax M3.1 files; without the patch the first one ends the test proc
 
 Drop-check on every bump: read load_arch_hparams() of src/models/minimax-m3.cpp -- once such a file is refused at load
 (and the padding is no bit mask, or the block size is checked), drop the patch.
+```
+
+## 0121-llama-a-quantized-file-names-no-alignment-it-does-not-have.patch
+
+**Files (1):** `src/llama-quant.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: a quantized file names no alignment it does not have
+
+A GGUF may name the alignment of its tensor data (general.alignment, a power of two; 32 without the key), and the reader
+looks for every tensor at a multiple of it. llama_model_quantize_impl() (src/llama-quant.cpp) copies the metadata of the
+input, that key included, and pads its output to the default: gguf takes the alignment only from a file it reads, not from
+gguf_set_kv(). A model of another alignment therefore quantized without an error into a file nothing loads ("tensor
+'output_norm.weight' has offset 8704, expected 12288").
+
+The key is left out of the output, which has the default alignment.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiShard.AModelWithAnAlignmentOfItsOwnLoadsWholeSplitAndQuantized
+(test_c_api.cpp: a page-aligned file, whole and split; the quantized file does not load without the patch).
+
+Drop-check on every bump: read the metadata copy of llama_model_quantize_impl() -- once the output is padded to the
+alignment it names, or the key is dropped, drop the patch.
 ```

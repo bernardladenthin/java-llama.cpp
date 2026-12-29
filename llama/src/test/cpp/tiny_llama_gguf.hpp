@@ -233,6 +233,9 @@ struct tiny_model_spec {
     // split.tensors.count -- and the path returned is the first file's. The weights are the unsplit
     // model's (same seed, same order), so both answer alike.
     std::string split_dir = {};
+    // The alignment of the tensor data, a power of two, which every file of the model names (general.alignment);
+    // 0: ggml's default of 32, and no key.
+    uint32_t alignment = 0;
     // > 0: a Mamba state that grows by exp(dt * ssm_a_growth) with every token instead of decaying,
     // so a long enough prompt overflows it to inf
     float ssm_a_growth = 0.0f;
@@ -881,6 +884,27 @@ inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
     return false;
 }
 
+// An empty GGUF whose tensors will lie `alignment` bytes apart (tiny_model_spec::alignment), nullptr when it cannot be
+// made. ggml takes the alignment from a file it reads only -- setting general.alignment on a context leaves its padding
+// at 32 --, so an empty file with the key is written and read back.
+inline gguf_context *init_empty_gguf(uint32_t alignment = 0) {
+    gguf_context *g = gguf_init_empty();
+    if (alignment == 0) {
+        return g;
+    }
+    gguf_set_val_u32(g, "general.alignment", alignment);
+    const std::string path = unique_gguf_path("jllama-aligned");
+    const bool written = write_gguf_whole(g, path);
+    gguf_free(g);
+    if (!written) {
+        return nullptr;
+    }
+    g = gguf_init_from_file(path.c_str(), {/*no_alloc*/ true, /*ctx*/ nullptr});
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return g;
+}
+
 // Writes g to path and, with a shard, the shard into a directory of its own next to it (<path without .gguf>.shards/
 // last-layer.gguf, an extra shard as --shard takes it), freeing the shard: path, or "" with neither file left behind
 // when a write fails part way (a full disk).
@@ -928,12 +952,12 @@ inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &
 // the main file unless a generator points it at a shard of its own.
 class gguf_file {
   public:
-    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16 * MIB)
-        : gguf_file(arch, seed, ctx_bytes, true) {}
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16 * MIB, uint32_t alignment = 0)
+        : gguf_file(arch, seed, ctx_bytes, alignment, true) {}
     // a file without general.architecture (an importance matrix has none)
     struct no_architecture {};
     gguf_file(no_architecture, unsigned seed, size_t ctx_bytes = 16 * MIB)
-        : gguf_file(std::string(), seed, ctx_bytes, false) {}
+        : gguf_file(std::string(), seed, ctx_bytes, 0, false) {}
     ~gguf_file() {
         gguf_free(g);
         ggml_free(ctx);
@@ -1082,8 +1106,9 @@ class gguf_file {
     std::string write_to(const std::string &path) { return write_gguf_whole(g, path) ? path : std::string(); }
 
   private:
-    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, bool with_architecture)
-        : arch_(arch), rng(seed), g(gguf_init_empty()), to(g) {
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, uint32_t alignment, bool with_architecture)
+        : arch_(arch), rng(seed), g(init_empty_gguf(alignment)), to(g) {
+        GGML_ASSERT(g != nullptr);
         ggml_init_params ip = {ctx_bytes, nullptr, false};
         ctx = ggml_init(ip);
         if (with_architecture) {
@@ -1434,7 +1459,8 @@ void add_dac_decoder(Add &add, const std::string &w, int c_in, int d0, const std
 class decoder_writer {
   public:
     explicit decoder_writer(const tiny_model_spec &model)
-        : spec(model), f(model.arch, 42, context_bytes(model)), n_layer_all(model.n_layer + model.n_layer_nextn) {}
+        : spec(model), f(model.arch, 42, context_bytes(model), model.alignment),
+          n_layer_all(model.n_layer + model.n_layer_nextn) {}
     virtual ~decoder_writer() = default;
     decoder_writer(const decoder_writer &) = delete;
     decoder_writer &operator=(const decoder_writer &) = delete;
@@ -1446,7 +1472,7 @@ class decoder_writer {
         vocabulary();
         globals();
         const bool split = !spec.split_dir.empty();
-        shard_ = shard_path != nullptr || split ? gguf_init_empty() : nullptr;
+        shard_ = shard_path != nullptr || split ? init_empty_gguf(spec.alignment) : nullptr;
         for (int il = 0; il < n_layer_all; ++il) {
             if (spec.mtp_only && il < spec.n_layer) {
                 continue;
@@ -5831,6 +5857,7 @@ class gguf_reader {
     uint32_t u32(const std::string &key) const { return gguf_get_val_u32(in, key_id(key)); }
     std::string str(const std::string &key) const { return gguf_get_val_str(in, key_id(key)); }
     size_t arr_n(const std::string &key) const { return gguf_get_arr_n(in, key_id(key)); }
+    size_t alignment() const { return gguf_get_alignment(in); }
     // the strings of an array key, nothing when the file has no such key
     std::vector<std::string> strings(const std::string &key) const {
         std::vector<std::string> values;

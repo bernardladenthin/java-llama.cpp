@@ -351,6 +351,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13792-b13794 bump (2026-12-29)**: not measured on a GPU -- the 16-byte vector paths of CUDA's
+  `DSV4_HC_PRE` / `DSV4_HC_POST` for prompts of 32 tokens or more (#36036; DeepSeek-V4, Qwen4 Exp). The CPU's ops are
+  held by `test_dsv4_hc.cpp`.
 - **From the b13791-b13792 bump (2026-12-29)**: not measured on a GPU -- OpenCL's flash attention on an Intel GPU with a
   context of 2048 or more (#36129), whose split kernel now runs in work groups of 32; before, it needed subgroups the
   program was not told to use. `inkling2_loop` runs on generated files only: no reference implementation holds what a

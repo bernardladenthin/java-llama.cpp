@@ -808,6 +808,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13794** (from b13792, two upstream commits; the patch series applies unchanged). The CUDA module runs
+  DeepSeek-V4's and Qwen4 Exp's residual streams faster for prompts of 32 tokens or more (#36036; not measured). llama.cpp's
+  converter names the alignment of the tensors in every file of a split model (#36147). And a model whose file names an
+  alignment of its own is quantized into a file that loads (`patches/0121`): `LlamaQuantizer` reported success for a
+  file no loader could read. Test: `CApiShard.AModelWithAnAlignmentOfItsOwnLoadsWholeSplitAndQuantized`.
 - **llama.cpp b13792** (from b13791, one upstream commit; the patch series applies unchanged). The OpenCL module's flash
   attention on an Intel GPU works with a context of 2048 or more (#36129; not measured). And a MiniMax M3 GGUF whose sparse
   attention llama.cpp cannot run -- another number of indexer heads than key heads, blocks that are no power of two, a

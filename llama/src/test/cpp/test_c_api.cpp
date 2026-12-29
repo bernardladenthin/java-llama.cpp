@@ -6549,6 +6549,53 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
     std::filesystem::remove_all(base, ignored);
 }
 
+TEST(CApiShard, AModelWithAnAlignmentOfItsOwnLoadsWholeSplitAndQuantized) {
+    // general.alignment: the distance of the tensors in a GGUF, 32 bytes unless the file names another (a page, for
+    // example). llama.cpp's converter wrote the key into the first file of a split model only until b13794 (#36147),
+    // and every file is read by its own key. The generator writes the same weights with the default and page-aligned,
+    // whole and split; they answer alike. The quantizer pads its output to 32 bytes and copied the key, so the reader
+    // looked for the tensors elsewhere and the output did not load (patches/0121).
+    constexpr uint32_t PAGE = 4096;
+    constexpr int N_PREDICT = 16;
+    const std::filesystem::path base = jllama_test::unique_temp_path("jllama-c-api-aligned");
+    tiny_model_spec spec = tiny_model_spec::llama("jllama-c-api-aligned");
+    const std::string plain = write_tiny_llama_gguf(spec);
+    spec.alignment = PAGE;
+    const std::string whole = write_tiny_llama_gguf(spec);
+    spec.split_dir = utf8_string(base);
+    const std::string split = write_tiny_llama_gguf(spec);
+    for (const std::string &path : {plain, whole, split}) {
+        ASSERT_FALSE(path.empty());
+    }
+    const std::filesystem::path second = base / (spec.prefix + "-00002-of-00002.gguf");
+    for (const std::string &path : {whole, split, utf8_string(second)}) {
+        EXPECT_EQ(jllama_test::gguf_reader(path, false).alignment(), PAGE) << path;
+    }
+    const std::string expected = greedy_answer_of_file(plain, {}, N_PREDICT);
+    ASSERT_FALSE(expected.empty());
+    for (const std::string &path : {whole, split}) {
+        EXPECT_EQ(greedy_answer_of_file(path, {}, N_PREDICT), expected) << path;
+    }
+
+    const std::string reference = utf8_string(base / "reference-q8_0.gguf");
+    ASSERT_EQ(jllama_quantize(plain.c_str(), reference.c_str(), LLAMA_FTYPE_MOSTLY_Q8_0, 2, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string quantized_answer = greedy_answer_of_file(reference, {}, N_PREDICT);
+    ASSERT_FALSE(quantized_answer.empty());
+    const std::string out = utf8_string(base / "aligned-q8_0.gguf");
+    for (const std::string &path : {whole, split}) {
+        ASSERT_EQ(jllama_quantize(path.c_str(), out.c_str(), LLAMA_FTYPE_MOSTLY_Q8_0, 2, false), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_EQ(greedy_answer_of_file(out, {}, N_PREDICT), quantized_answer) << path << ": " << jllama_last_error();
+    }
+
+    std::error_code ignored;
+    for (const std::string &path : {plain, whole}) {
+        std::filesystem::remove(path, ignored);
+    }
+    std::filesystem::remove_all(base, ignored);
+}
+
 TEST(CApiShard, AnExtraShardInAnotherDirectoryCompletesTheModel) {
     // --shard (llama.cpp b12233, ModelParameters.addShard): an extra GGUF with tensors of the model,
     // wherever it lies. The generator writes the same weights twice, once whole and once with the last
