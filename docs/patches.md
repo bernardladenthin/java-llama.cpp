@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**103 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**104 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -125,6 +125,7 @@ match a binary to this page.
 | 0117 | [`0117-llama-plamo2-keeps-the-sequences-of-a-batch-apart.patch`](#0117-llama-plamo2-keeps-the-sequences-of-a-batch-apartpatch) | llama: PLaMo 2 keeps the sequences of a batch apart | 1 | 2 |
 | 0118 | [`0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-load.patch`](#0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-loadpatch) | llama: an indexer key length that is no multiple of 64 fails the load | 1 | 1 |
 | 0119 | [`0119-common-a-host-can-observe-the-errors-its-thread-logs.patch`](#0119-common-a-host-can-observe-the-errors-its-thread-logspatch) | common: a host can observe the errors its thread logs | 2 | 4 |
+| 0120 | [`0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-load.patch`](#0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-loadpatch) | llama: a MiniMax M3 indexer that cannot run fails the load | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -4199,4 +4200,35 @@ without the patch) and CApiLoadErrors.ALoadTheServerRefusesNamesItsReason (test_
 
 Drop-check on every bump: read server_context::load_model() -- once it hands its caller the reason (an exception, an
 error string), drop the patch and read that in jllama_engine.cpp.
+```
+
+## 0120-llama-a-minimax-m3-indexer-that-cannot-run-fails-the-load.patch
+
+**Files (1):** `src/models/minimax-m3.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: a MiniMax M3 indexer that cannot run fails the load
+
+MiniMax M3's sparse attention (src/models/minimax-m3.cpp, llm_graph_input_msa) ranks blocks of positions with an
+indexer whose hyperparameters were read unchecked, so a damaged GGUF, or one --override-kv away from a good one, ended
+the process -- the JVM, for LlamaModel -- at its load or later:
+
+- attention.indexer.block_size 0 was a GGML_ASSERT while the hyperparameters were read. The positions are padded to
+  whole blocks with GGML_PAD, a bit mask, which is right for a power of two only: with blocks of 3 or 6 the 256th
+  position had no block, so the model answered short prompts and the first one that long ended the process; blocks of
+  100000 did at the load, and a value above INT32_MAX is a negative int there.
+- attention.indexer.top_k above INT32_MAX is a negative number of blocks (a segmentation fault, or a std::bad_alloc without
+  a name).
+- attention.indexer.head_count other than the layer's key heads failed "MSA: one indexer head per GQA group" when the
+  first graph was built.
+
+load_arch_hparams() throws naming the key, which the load reports as "error loading model hyperparameters: ...".
+
+Guard in java-llama.cpp's src/test/cpp/: CApiMiniMaxM3.AnIndexerLlamaCppDoesNotRunFailsTheLoadByName (test_c_api.cpp:
+generated MiniMax M3.1 files; without the patch the first one ends the test process).
+
+Drop-check on every bump: read load_arch_hparams() of src/models/minimax-m3.cpp -- once such a file is refused at load
+(and the padding is no bit mask, or the block size is checked), drop the patch.
 ```

@@ -439,6 +439,8 @@ struct tiny_model_spec {
     // the last indexer_local_blocks always among them
     uint32_t indexer_block_size = 4;
     uint32_t indexer_local_blocks = 1;
+    // minimax-m3: the query heads of the indexer; 0 is one per key head, the only number llama.cpp runs
+    int indexer_n_head = 0;
     // glm-loop: the layers [loop_start, loop_end) run twice. Each pass is gated: the pass's output is its input plus
     // beta times what the pass changed, beta = sigmoid(gate . rms_norm(input) + bias), one gate and bias per pass.
     // The gates are alternating +-loop_gate_weight and draw no random numbers, so a glm-dsa of the same shape has the
@@ -1972,19 +1974,20 @@ class minimax_m3_writer : public shared_expert_moe_writer {
     void arch_keys() override {
         shared_expert_moe_writer::arch_keys();
         sigmoid_router();
-        indexer_keys(spec.n_head_kv, spec.indexer_key_length);
+        indexer_keys(indexer_heads(), spec.indexer_key_length);
         f.u32(f.key("attention.indexer.block_size"), spec.indexer_block_size);
         f.u32(f.key("attention.indexer.local_blocks"), spec.indexer_local_blocks);
         if (spec.indexer_types_key) {
             indexer_types();
         }
     }
+    int indexer_heads() const { return spec.indexer_n_head > 0 ? spec.indexer_n_head : spec.n_head_kv; }
     void before_attention(const std::string &p) override { qk_norms(p, spec.head_dim); }
     void layer(int il, const std::string &p) override {
         shared_expert_moe_writer::layer(il, p);
         amplify_attention(p + "attn_v.weight", p + "attn_output.weight");
         if (spec.indexer_types[il] != 0) {
-            random(p + "indexer.q_proj.weight", {spec.n_embd, spec.n_head_kv * spec.indexer_key_length}, 0.5f);
+            random(p + "indexer.q_proj.weight", {spec.n_embd, indexer_heads() * spec.indexer_key_length}, 0.5f);
             random(p + "indexer.k_proj.weight", {spec.n_embd, spec.indexer_key_length}, 0.5f);
             ones(p + "indexer.q_norm.weight", spec.indexer_key_length);
             ones(p + "indexer.k_norm.weight", spec.indexer_key_length);
@@ -3089,13 +3092,47 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
 // embedding and output carry two padding rows past it, as the converter writes them. embd is the hidden
 // size; the heads stay 4 x 8 wide (key_length), and a DSpark draft (write_tiny_inkling2_dspark_gguf)
 // needs at least 130: its Markov head packs 2 + 2 * 64 values of every draw into a row of the hidden size.
-inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-inkling2", int n_swa = 8,
-                                            int embd = 32) {
-    const int EMBD = embd;
-    constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16, N_LAYER_A = 3;
+struct tiny_inkling2_spec {
+    std::string prefix = "jllama-inkling2";
+    int n_swa = 8;
+    int embd = 32;
+    std::vector<bool> swa = {true, false, true}; // a layer each: sliding window or full attention
+    int block_size = 2;                          // attn_res.block_size, the layers of a depth block
+    // Inkling 2 with a loop (arch "inkling2_loop", Inkling2LoopModel in conversion/inkling2.py): the layers
+    // [loop_start, loop_end) run loop_count times over the same weights, each pass from the input of the first one and
+    // with KV rows and convolution states of its own. From the second pass on, four controllers per layer (on the
+    // inputs of Q, K, V and the experts) forget a share of their input and add a share of a message, a depth mix of the
+    // blocks the pass before left. loop_end 0 writes the plain decoder: the weights of both are the same, since the
+    // loop's tensors are drawn after every other one.
+    int loop_start = 0, loop_end = 0;
+    uint32_t loop_count = 2;
+    bool loop_varying = false;                  // a loop whose passes the host may change; a single one is allowed
+    float loop_gain = 0.5f, loop_forget = 0.5f; // the spread of the controllers' two outputs, 0: they do nothing
+    static constexpr int LOOP_RANK = 6, LOOP_CTRL = 4; // LOOP_CTRL: the controllers of a layer
+
+    // a block before the loop, a loop of two blocks with both attention types, and a layer after it
+    static tiny_inkling2_spec loop(const std::string &prefix) {
+        tiny_inkling2_spec spec;
+        spec.prefix = prefix;
+        spec.swa = {true, false, true, false, true, true, false};
+        spec.loop_start = 2;
+        spec.loop_end = 6;
+        return spec;
+    }
+    int n_layer() const { return static_cast<int>(swa.size()); }
+    bool loops() const { return loop_end > 0; }
+    // how often a layer runs: the layers a DSpark draft counts (its last target layer is the final norm output)
+    int n_visits() const {
+        return n_layer() + (loops() ? static_cast<int>(loop_count - 1) * (loop_end - loop_start) : 0);
+    }
+};
+
+inline std::string write_tiny_inkling2_gguf(const tiny_inkling2_spec &spec) {
+    const int EMBD = spec.embd, n_swa = spec.n_swa, N_LAYER_A = spec.n_layer();
+    constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16;
     constexpr int N_EXPERT_A = 4, N_EXPERT_USED_A = 2, N_REL = 4, REL_EXTENT = 16, N_CONV = 4, VOCAB_PAD = 2;
-    gguf_file f("inkling2", 29);
-    const std::vector<bool> swa = {true, false, true};
+    gguf_file f(spec.loops() ? "inkling2_loop" : "inkling2", 29);
+    const std::vector<bool> &swa = spec.swa;
     f.u32(f.key("context_length"), 2048);
     f.u32(f.key("embedding_length"), EMBD);
     f.u32(f.key("block_count"), N_LAYER_A);
@@ -3113,7 +3150,14 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     f.f32(f.key("attention.log_scale_alpha"), 0.1f);
     f.u32(f.key("attention.sliding_window"), static_cast<uint32_t>(n_swa));
     f.flags(f.key("attention.sliding_window_pattern"), swa);
-    f.u32(f.key("attn_res.block_size"), 2);
+    f.u32(f.key("attn_res.block_size"), static_cast<uint32_t>(spec.block_size));
+    if (spec.loops()) {
+        f.u32(f.key("loop.start"), static_cast<uint32_t>(spec.loop_start));
+        f.u32(f.key("loop.end"), static_cast<uint32_t>(spec.loop_end));
+        f.u32(f.key("loop.count"), spec.loop_count);
+        f.u32(f.key("loop.gate_rank"), tiny_inkling2_spec::LOOP_RANK);
+        f.flag(f.key("loop.varying"), spec.loop_varying);
+    }
     f.u32(f.key("shortconv.l_cache"), N_CONV);
     f.f32(f.key("activation.situ_beta"), 0.2f);
     f.f32(f.key("activation.situ_linear_beta"), 0.3f);
@@ -3174,7 +3218,26 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
         f.random(p + "ffn_gate_up_exps.weight", {EMBD, 2 * FF_EXP, N_EXPERT_A});
         f.random(p + "ffn_down_exps.weight", {FF_EXP, EMBD, N_EXPERT_A});
     }
-    return f.write(prefix);
+    for (int il = spec.loop_start; il < spec.loop_end; ++il) {
+        const std::string p = block(il) + "loop_";
+        f.random(p + "msg_query.weight", {EMBD, tiny_inkling2_spec::LOOP_CTRL}, 0.5f);
+        for (const char *input : {"q", "k", "v", "ffn"}) {
+            const std::string ctrl = p + input + "_ctrl_";
+            f.random(ctrl + "down.weight", {2 * EMBD, tiny_inkling2_spec::LOOP_RANK});
+            f.random(ctrl + "gain.weight", {tiny_inkling2_spec::LOOP_RANK, EMBD}, spec.loop_gain);
+            f.random(ctrl + "forget.weight", {tiny_inkling2_spec::LOOP_RANK, EMBD}, spec.loop_forget);
+        }
+    }
+    return f.write(spec.prefix);
+}
+
+inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-inkling2", int n_swa = 8,
+                                            int embd = 32) {
+    tiny_inkling2_spec spec;
+    spec.prefix = prefix;
+    spec.n_swa = n_swa;
+    spec.embd = embd;
+    return write_tiny_inkling2_gguf(spec);
 }
 
 // An Inkling 2 DSpark draft (llama.cpp's dflash architecture with the DSpark Markov head, b12720, #32218)

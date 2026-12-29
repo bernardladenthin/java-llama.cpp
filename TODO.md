@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13791-b13792 bump (2026-12-29)**: not measured on a GPU -- OpenCL's flash attention on an Intel GPU with a
+  context of 2048 or more (#36129), whose split kernel now runs in work groups of 32; before, it needed subgroups the
+  program was not told to use. `inkling2_loop` runs on generated files only: no reference implementation holds what a
+  message of the pass before adds, only that each of its tensors is read and that a loop whose controllers add nothing is
+  the plain decoder.
 - **From the b13762-b13791 bump (2026-12-28)**: not measured on a GPU -- Vulkan's fusion of the ops after a matrix product
   (#35040), its host buffers per device (#35935) and the faster delta net on Xe2 (#35987), the tuned flash attention on
   Metal (#34978), and the 16-column flash attention kernel CUDA no longer takes on Volta (#36106), whose architecture
@@ -358,7 +363,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
   because its task queue names no thread count; once upstream turns it on, the stop cases of `CApiServer` run through it.
 - **From the b13761-b13762 bump (2026-12-28)**: the MiniCPM projectors run on generated files only, never on a real
   model, and no test compares the positions of a tiled picture (`mtmd_canvas_decoder_pos`) with MiniCPM's own code; its
-  overview with two tokens on one cell (a very wide or tall picture) and a video are not reached either.
+  overview with two tokens on one cell and a video are not reached either (nine tiles in a row or a column are).
 - **From the b13753-b13761 bump (2026-12-28)**: not measured on a GPU -- the matrix-vector kernels of CUDA and ROCm,
   configured per GPU generation (#36068), CUDA's pipelined matrix kernel for Q4_K, Q5_K and IQ4_XS experts on Blackwell
   (#34310; it needs a mean of 8 tokens per expert), CUDA's few-row kernel for FP8 E4M3 experts (#35548), and the MoE
@@ -367,10 +372,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
   BF16 (#35361; a loopback RPC server holds the answers, not the speed), the text after a picture without new
   allocations (#36083; a test counts the reservations), and SYCL's chunked gated delta net for long prompts (#35005,
   `GGML_SYCL_GDN_CHUNKED`, on by default), its convolution fusion over a cached state (#35866) and its deterministic
-  oneDNN matmuls (#35259). BF16 of `inkling2-loop` is not reached by a test: no generator writes that architecture. And
-  a MiniMax M3 file with `attention.indexer.block_size` 0 ends the process at a `GGML_ASSERT` of its load, as one whose
-  indexer head count is not its key head count does when the first graph is built; `patches/0118` shows how a load refuses
-  such a file by name.
+  oneDNN matmuls (#35259).
 - **From the b13723-b13735 bump (2026-12-27)**: not measured on a GPU -- BF16 activations (`ModelParameters.setActType`,
   #33975; a loopback RPC server holds the answers, not the speed or the memory), CUDA's kernels for matrices with few
   rows (#36014) and the strided batched GEMM (#35989), Vulkan's integer dot products for IQ2_XXS, IQ2_XS, IQ2_S,

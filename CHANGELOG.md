@@ -808,6 +808,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13792** (from b13791, one upstream commit; the patch series applies unchanged). The OpenCL module's flash
+  attention on an Intel GPU works with a context of 2048 or more (#36129; not measured). And a MiniMax M3 GGUF whose sparse
+  attention llama.cpp cannot run -- another number of indexer heads than key heads, blocks that are no power of two, a
+  block count out of range -- fails its load by the key's name instead of ending the process (`patches/0120`). Tests:
+  `CApiInkling2Loop`, over the looped Inkling 2 the test generator writes now, `CApiMiniMaxM3`, `CApiActType` and
+  `CApiMiniCpmVision`, and a row of `CApiEveryTensor`.
 - **llama.cpp b13791** (from b13762, 29 upstream commits). With `enableSwaFull()` a saved slot of a model with a sliding
   attention window holds the whole prompt, so a restored slot can go back further than the window (#34469). A context shift
   no longer scales the cached keys once more on a model with YaRN or an attention factor of its own, whose answers got

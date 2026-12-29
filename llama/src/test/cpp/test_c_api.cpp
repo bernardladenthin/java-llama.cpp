@@ -5601,6 +5601,10 @@ std::vector<generated_architecture> generated_architectures() {
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
+        {"inkling2_loop",
+         []() {
+             return write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-every-tensor-inkling2-loop"));
+         }},
         {"deepseek2", spec(tiny_model_spec::deepseek2("jllama-c-api-every-tensor-deepseek2"))},
         {"grovemoe", spec(tiny_model_spec::grovemoe("jllama-c-api-every-tensor-grovemoe"))},
         {"qwen1", spec(tiny_model_spec::qwen1("jllama-c-api-every-tensor-qwen1"))},
@@ -5844,7 +5848,8 @@ INSTANTIATE_TEST_SUITE_P(
                       sweep_case{"grovemoe"}, sweep_case{"qwen1"}, sweep_case{"nemochonk"}, sweep_case{"gptneox"},
                       sweep_case{"llama4"}, sweep_case{"lfm2"}, sweep_case{"quark"}, sweep_case{"glm_dsa"},
                       sweep_case{"glm_loop"}, sweep_case{"plamo2"}, sweep_case{"gemma4_ple"}, sweep_case{"granite"},
-                      sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"}),
+                      sweep_case{"granite_moe"}, sweep_case{"granite_switch"}, sweep_case{"qwen35moe"},
+                      sweep_case{"inkling2_loop"}),
     sweep_case_name);
 
 namespace {
@@ -9191,6 +9196,118 @@ TEST(CApiInkling2, FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswer
     std::filesystem::remove(path, ignored);
 }
 
+// Inkling 2 with a loop (arch "inkling2_loop", tiny_inkling2_spec::loop): four of its seven layers run twice, with KV
+// rows and convolution states per pass, and from the second pass on the controllers of a layer mix in what the pass
+// before left. No model of the CI set has the architecture. Coverage unless a comment names a red check.
+
+TEST(CApiInkling2Loop, AnInkling2LoopModelAnswersAndRestoresItsHybridState) {
+    // the slot file holds the KV rows and the convolution states of every pass
+    const std::string path = write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop"));
+    ASSERT_FALSE(path.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_answers_and_restores_its_slot(path, "inkling2-loop", "inkling2_loop", {},
+                                                                 {"inkling2-loop.bin",
+                                                                  GREEDY_16_REQUEST,
+                                                                  {"cache_n", "prompt_n"},
+                                                                  {"cache_n", "prompt_n"},
+                                                                  true,
+                                                                  true,
+                                                                  false,
+                                                                  false}));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInkling2Loop, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // One token at a time every pass reads its own rows and convolution states of the steps before.
+    const std::string path = write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-ubatch"));
+    ASSERT_FALSE(path.empty());
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you today", 6), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInkling2Loop, TwoSlotsAtOnceAnswerAsEachAlone) {
+    const std::string path = write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-slots"));
+    ASSERT_FALSE(path.empty());
+    expect_two_slots_answer_as_each_alone(path, {"Hello there, how are you", "Yellow paint, how are you"}, "256");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInkling2Loop, APassWhoseControllersAddNothingRepeatsTheFirstOne) {
+    // Every pass starts from the input of the first one. A controller answers (1 - forget) * input + gain * message, so
+    // with both outputs zero each pass computes what the first one computed, and the file answers as the plain Inkling
+    // 2 of the same weights, bit for bit, whether the layers run twice or three times; and so does a varying loop of
+    // one pass, which reaches no controller. With either output alone the answer is another one, and with a third pass
+    // a third one. It pins the start of a pass, the layer a cache slot of a later pass takes its weights and its
+    // attention type from and the blocks it begins with. Red with a pass that starts from the output of the one before.
+    const std::string request = probe_request("Yellow paint, how are you", 6);
+    const auto answer = [&](const std::function<void(tiny_inkling2_spec &)> &change) {
+        tiny_inkling2_spec spec = tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-passes");
+        change(spec);
+        const std::string path = write_tiny_inkling2_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        const json j = answer_of_file(path, {}, request);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        return j.value("completion_probabilities", json()).dump();
+    };
+    const auto controllers = [&](float gain, float forget, uint32_t passes) {
+        return answer([&](tiny_inkling2_spec &spec) {
+            spec.loop_gain = gain;
+            spec.loop_forget = forget;
+            spec.loop_count = passes;
+        });
+    };
+    const std::string plain = answer([](tiny_inkling2_spec &spec) { spec.loop_start = spec.loop_end = 0; });
+    ASSERT_NE(plain, json().dump());
+    EXPECT_EQ(controllers(0.0f, 0.0f, 2), plain);
+    EXPECT_EQ(controllers(0.0f, 0.0f, 3), plain);
+    EXPECT_EQ(answer([](tiny_inkling2_spec &spec) {
+                  spec.loop_count = 1;
+                  spec.loop_varying = true;
+              }),
+              plain);
+    const std::set<std::string> apart = {plain, controllers(0.5f, 0.0f, 2), controllers(0.0f, 0.5f, 2),
+                                         controllers(0.5f, 0.5f, 2), controllers(0.5f, 0.5f, 3)};
+    EXPECT_EQ(apart.size(), 5u) << "a controller or a pass changed nothing";
+}
+
+TEST(CApiInkling2Loop, ALoopLlamaCppDoesNotRunIsRefusedAndTheProcessGoesOn) {
+    // A loop starts behind the first layer and ends inside the model, both at a block's start, runs at least twice
+    // when its passes are fixed, and has at most as many layers over all passes as llama.cpp has room for.
+    const std::string path = write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-refused"));
+    ASSERT_FALSE(path.empty());
+    const struct {
+        const char *override_kv;
+        const char *reason;
+    } rows[] = {{"loop.start=int:0", "invalid loop core [0, 6)"},  {"loop.start=int:3", "invalid loop core [3, 6)"},
+                {"loop.start=int:6", "invalid loop core [6, 6)"},  {"loop.end=int:5", "invalid loop core [2, 5)"},
+                {"loop.end=int:8", "invalid loop core [2, 8)"},    {"loop.count=int:1", "1 passes"},
+                {"loop.gate_rank=int:0", "gate rank 0"},           {"loop.count=int:1000", "exceed the maximum of"},
+                {"attn_res.block_size=int:4", "with block size 4"}};
+    for (const auto &row : rows) {
+        SCOPED_TRACE(row.override_kv);
+        expect_load_refused(path, {"--override-kv", std::string("inkling2_loop.") + row.override_kv},
+                            {"inkling2_loop: ", row.reason}, reason_in::error);
+    }
+    ASSERT_NO_FATAL_FAILURE(expect_loads_and_answers(path));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInkling2Loop, TheQuantizerKeepsTheLoopsTensorsInF32) {
+    // The reference quantizes neither the message queries nor the controllers; their rows of 32 and 64 values would fit
+    // Q8_0's blocks, so their names decide.
+    const std::string path = write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-quant"));
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(
+        path, {"blk.2.attn_q.weight", "blk.5.ffn_gate_up_exps.weight"},
+        {"blk.2.loop_msg_query.weight", "blk.2.loop_q_ctrl_down.weight", "blk.5.loop_ffn_ctrl_down.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
     // Two requests on two slots are decoded in one batch, each with its own convolution state, KV
     // rows and relative positions. A state or a row read from the other sequence changes the
@@ -9213,9 +9330,13 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
 namespace {
 // With the draft: no --spec-type (the models handler reads draft-dflash from the draft's architecture, and
 // the DFlash driver runs the DSpark head of the loaded draft), draft-dspark, draft-dflash and none.
-void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::string &prefix) {
-    const std::string path = write_tiny_inkling2_gguf(prefix + "-target", 8, 160);
-    const std::string draft = write_tiny_inkling2_dspark_gguf(prefix, 160, 8, markov_context);
+void expect_dspark_drafts_and_answers_the_same(bool markov_context, tiny_inkling2_spec target) {
+    const std::string prefix = target.prefix;
+    target.prefix += "-target";
+    target.embd = 160;
+    const std::string path = write_tiny_inkling2_gguf(target);
+    const std::string draft = write_tiny_inkling2_dspark_gguf(prefix, target.embd, target.n_swa, markov_context, false,
+                                                              false, false, target.n_visits());
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
     std::map<std::string, draft_run> runs;
@@ -9350,13 +9471,19 @@ TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnsw
 TEST(CApiInkling2, ADSparkDraftWithItsMarkovContextDraftsAndAnswersWhatTheTargetAnswersAlone) {
     // The Inkling 2 head: the rnn Markov head that reads the context state f_rnn, which comes back from
     // the injection of every prompt token as h_nextn; without it for the token before a block, no draft.
-    expect_dspark_drafts_and_answers_the_same(true, "jllama-c-api-inkling2-dspark");
+    expect_dspark_drafts_and_answers_the_same(true, {"jllama-c-api-inkling2-dspark"});
 }
 
 TEST(CApiInkling2, ADSparkDraftWithThePlainMarkovHeadDraftsAndAnswersWhatTheTargetAnswersAlone) {
     // The plain Markov head over the same draft layers: a chain of markov_w1 rows from the argmax of
     // every block position, no state and no context.
-    expect_dspark_drafts_and_answers_the_same(false, "jllama-c-api-inkling2-dspark-plain");
+    expect_dspark_drafts_and_answers_the_same(false, {"jllama-c-api-inkling2-dspark-plain"});
+}
+
+TEST(CApiInkling2Loop, ADSparkDraftReadsTheInputsOfTheLayersPassByPass) {
+    // The draft's target layers count the layers as they run (b12720's features by visit): eleven for seven layers of
+    // which four run twice, and the last id is the final norm output.
+    expect_dspark_drafts_and_answers_the_same(true, tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-dspark"));
 }
 
 TEST(CApiInkling2, ADSparkDraftSampledAtATemperatureAnswersTheSameRequestTheSame) {
@@ -11029,6 +11156,45 @@ TEST(CApiMiniMaxM3, AFileThatDoesNotNameItsIndexerLayersIsReadByItsTensors) {
         ASSERT_TRUE(answers[1].contains("completion_probabilities")) << answers[1].dump();
         EXPECT_EQ(answers[0].at("completion_probabilities"), answers[1].at("completion_probabilities"));
     }
+}
+
+TEST(CApiMiniMaxM3, AnIndexerLlamaCppDoesNotRunFailsTheLoadByName) {
+    // patches/0120: query heads of the indexer that are not one per key head and blocks of 0 positions, or of more than
+    // an int holds, ended the process at the load; blocks that are no power of two did with the first prompt of 256
+    // tokens, since the graph pads the positions to whole blocks with a bit mask; and a top_k beyond an int was a
+    // segmentation fault or an error without a name.
+    const auto with = [](const std::string &name, const auto &change) {
+        tiny_model_spec spec = minimax_m31("jllama-c-api-minimax-m31-" + name);
+        change(spec);
+        return spec;
+    };
+    constexpr uint32_t NEGATIVE = 1u << 31; // INT32_MIN as the int the graph computes with
+    const struct {
+        tiny_model_spec spec;
+        std::string reason; // behind "minimax-m3.attention.indexer."
+    } rows[] = {
+        {with("heads", [](tiny_model_spec &spec) { spec.indexer_n_head = 4; }),
+         "head_count: 4 does not match the 2 key heads of layer 0"},
+        {with("no-block", [](tiny_model_spec &spec) { spec.indexer_block_size = 0; }),
+         "block_size: 0 is no power of two"},
+        {with("block-of-3", [](tiny_model_spec &spec) { spec.indexer_block_size = 3; }),
+         "block_size: 3 is no power of two"},
+        {with("block", [](tiny_model_spec &spec) { spec.indexer_block_size = NEGATIVE; }), "block_size: 2147483648"},
+        {with("top-k", [](tiny_model_spec &spec) { spec.indexer_top_k = NEGATIVE; }), "top_k: 2147483648"},
+    };
+    std::error_code ignored;
+    for (const auto &row : rows) {
+        SCOPED_TRACE(row.reason);
+        const std::string path = write_tiny_llama_gguf(row.spec);
+        ASSERT_FALSE(path.empty());
+        expect_load_refused(path, {}, {"minimax-m3.attention.indexer." + row.reason}, reason_in::error);
+        std::filesystem::remove(path, ignored);
+    }
+    // the process goes on
+    const std::string path = write_tiny_llama_gguf(minimax_m31("jllama-c-api-minimax-m31-runs"));
+    ASSERT_FALSE(path.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_loads_and_answers(path));
+    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiMiniMaxM3, TheQuantizerKeepsTheIndexerInF32) {
@@ -22239,6 +22405,24 @@ TEST(CApiMiniCpmVision, APictureIsItsOverviewItsTilesAndTheirSeparators) {
     }
 }
 
+TEST(CApiMiniCpmVision, ARowAndAColumnOfNineTilesAreAnswered) {
+    // The longest pictures the preprocessor cuts, nine tiles in a row and in a column: the overview keeps the picture's
+    // shape (96 x 16 pixels, six cells), so its cells lie apart on the canvas the tiles span. Both have an overview,
+    // nine tiles and </image>, nine <slice> and nine </slice>; the column adds a line break after eight of its rows.
+    constexpr int TILES = 9, TILE_CELLS = 4, OVERVIEW_CELLS = 6;
+    with_minicpm("long", {}, [&](jllama_model *model) {
+        const auto tokens = [&](int columns, int rows) {
+            return tokens_evaluated(model, media_prompt_request(model, minicpm_picture(columns, rows)));
+        };
+        const int none = tokens(1, 1) - (TILE_CELLS + 1);
+        const int row = OVERVIEW_CELLS + TILES * TILE_CELLS + 1 + 2 * TILES;
+        EXPECT_EQ(tokens(TILES, 1) - none, row);
+        EXPECT_EQ(tokens(1, TILES) - none, row + TILES - 1);
+        EXPECT_NE(first_step_of_media(model, minicpm_picture(TILES, 1)).dump(),
+                  first_step_of_media(model, minicpm_picture(1, TILES)).dump());
+    });
+}
+
 TEST(CApiMiniCpmVision, MiniCpmO55SeesWhatMiniCpmV47Sees) {
     // One graph, one canvas: the same weights under either projector type give the same answer, bit for bit, to a
     // picture of one tile and to a tiled one.
@@ -24573,14 +24757,17 @@ static void bf16_activations_are_used_on_a_device_that_supports_them() {
     const struct {
         std::string path;
         bool small_ubatches_in_f32;
+        double tolerance; // the rounding adds up over the layers: 0.01 over three of Inkling 2, 0.06 over eleven
     } models[] = {
-        {write_tiny_q8_0_gguf(tiny_model_spec::llama("jllama-c-api-act-type-llama")), false},
-        {write_tiny_q8_0_gguf(tiny_model_spec::llama_moe("jllama-c-api-act-type-moe")), false},
-        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35("jllama-c-api-act-type-qwen35")), false},
-        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35moe("jllama-c-api-act-type-qwen35moe")), false},
-        {into_q8_0(write_tiny_inkling2_gguf("jllama-c-api-act-type-inkling2")), true},
+        {write_tiny_q8_0_gguf(tiny_model_spec::llama("jllama-c-api-act-type-llama")), false, 0.05},
+        {write_tiny_q8_0_gguf(tiny_model_spec::llama_moe("jllama-c-api-act-type-moe")), false, 0.05},
+        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35("jllama-c-api-act-type-qwen35")), false, 0.05},
+        {write_tiny_q8_0_gguf(tiny_model_spec::qwen35moe("jllama-c-api-act-type-qwen35moe")), false, 0.05},
+        {into_q8_0(write_tiny_inkling2_gguf("jllama-c-api-act-type-inkling2")), true, 0.05},
+        {into_q8_0(write_tiny_inkling2_gguf(tiny_inkling2_spec::loop("jllama-c-api-act-type-inkling2-loop"))), true,
+         0.15},
     };
-    for (const auto &[path, small_ubatches_in_f32] : models) {
+    for (const auto &[path, small_ubatches_in_f32, tolerance] : models) {
         SCOPED_TRACE(path);
         for (const char *ubatch : {"512", "1"}) {
             SCOPED_TRACE(std::string("-ub ") + ubatch);
@@ -24595,7 +24782,7 @@ static void bf16_activations_are_used_on_a_device_that_supports_them() {
             EXPECT_EQ(bf16.log.find("act_type = bf16 is not used") != std::string::npos, in_f32) << bf16.log;
             EXPECT_EQ(bf16.answer.at("completion_probabilities") == f32.answer.at("completion_probabilities"), in_f32)
                 << (in_f32 ? "a small ubatch was not computed in F32" : "the activations were not computed in BF16");
-            expect_same_greedy_answer(f32.answer, bf16.answer, 0.05);
+            expect_same_greedy_answer(f32.answer, bf16.answer, tolerance);
         }
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
