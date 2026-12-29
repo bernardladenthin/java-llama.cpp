@@ -351,6 +351,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13805-b13806 bump (2026-12-29)**: the reworked few-token kernel of the ROCm module (#33411) is not measured,
+  nor run, on an AMD GPU; it was compiled for all 27 targets of the Linux jar. Upstream's `test-backend-ops -o MUL_MAT` on
+  an RDNA 3 or 4 card and on an Instinct (gfx908 to gfx950) would show both.
 - **From the b13801-b13805 bump (2026-12-29)**: the GPU changes are not measured -- CUDA's matrix-vector kernel for short
   rows, which stops after one pass of its loop (#36163), and Metal's allocation order for fused operations (#36186:
   upstream's `test-backend-ops` and its fusion list hold it).

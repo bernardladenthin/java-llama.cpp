@@ -808,6 +808,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   UBI 8 `openjdk-21-runtime` 1.24-10 (RHEL 8.10, glibc 2.28, OpenJDK 21.0.13.1).
 - **CI:** the macOS jar is packaged by a job of its own (`package-macos`). A missing macOS runner holds back that jar, its
   smoke run and the publication; the other jars are packaged and launched without it.
+- **llama.cpp b13806** (from b13805, one upstream commit; the patch series applies unchanged). ROCm: the kernel for a
+  batch of few tokens over quantized weights is reworked for RDNA 3 and 4 and runs on the Instinct GPUs (CDNA) as well.
 - **llama.cpp b13805** (from b13801, four upstream commits; the patch series applies unchanged). A chat template may ask
   `loop.changed(...)`, which failed the render before. On Metal, a fused operation's inputs stay in memory until it has
   read them. Test: `CApiTemplate`.
