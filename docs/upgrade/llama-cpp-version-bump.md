@@ -145,6 +145,22 @@ for each:
   them as `ONEAPI_DLE_URL` / `ONEAPI_ONEDNN_URL` / `LEVEL_ZERO_*` under `KEEP IN SYNC WITH UPSTREAM`. Intel
   publishes no checksum next to the files, so the URL is the pin.
 
+### Compiling a HIP change without ROCm
+
+A change of `ggml/src/ggml-cuda/` reaches the ROCm jars, whose `GPU_TARGETS` go further than upstream's, and the ROCm jobs
+are the slowest of the pipeline. Whether a changed `.cu` file compiles for every target can be asked beforehand without a
+ROCm install: clang 20 and the headers of `ROCm/HIP`, `ROCm/clr` (hipamd) and hipBLAS, device code to assembly only,
+
+```bash
+clang++ -x hip --offload-arch=<target> --cuda-device-only -nogpulib -nogpuinc \
+  -include __clang_hip_runtime_wrapper.h -include <llama.cpp>/ggml/src/ggml-cuda/device-pass.h \
+  -idirafter <HIP headers> -D__HIP_ROCclr__=1 -D__HIP_PLATFORM_AMD__=1 -DGGML_USE_HIP -DNDEBUG -O2 -std=c++17 \
+  -I<llama.cpp>/ggml/include -I<llama.cpp>/ggml/src -I<llama.cpp>/ggml/src/ggml-cuda \
+  -S -o /dev/null <llama.cpp>/ggml/src/ggml-cuda/<file>.cu
+```
+
+once per target of the job's `GPU_TARGETS`, and first at the old pin, which has to compile. It links nothing and runs nothing.
+
 ---
 
 ## License texts on a bump
