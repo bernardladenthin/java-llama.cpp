@@ -9422,8 +9422,10 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
 // greedy sampling the answer is the target's alone; what the test holds is that the path runs and drafts.
 namespace {
 // With the draft: no --spec-type (the models handler reads draft-dflash from the draft's architecture, and
-// the DFlash driver runs the DSpark head of the loaded draft), draft-dspark, draft-dflash and none.
-void expect_dspark_drafts_and_answers_the_same(bool markov_context, tiny_inkling2_spec target) {
+// the DFlash driver runs the DSpark head of the loaded draft), draft-dspark, draft-dflash and none. The answers agree
+// within `tolerance` (expect_same_greedy_answer).
+void expect_dspark_drafts_and_answers_the_same(bool markov_context, tiny_inkling2_spec target,
+                                               double tolerance = 1e-3) {
     const std::string prefix = target.prefix;
     target.prefix += "-target";
     target.embd = 160;
@@ -9447,7 +9449,7 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, tiny_inkling
     EXPECT_FALSE(runs[""].answer.at("content").get<std::string>().empty());
     for (const char *type : {"auto", "draft-dspark", "draft-dflash", "none"}) {
         SCOPED_TRACE(type);
-        expect_same_greedy_answer(runs[""].answer, runs[type].answer);
+        expect_same_greedy_answer(runs[""].answer, runs[type].answer, tolerance);
     }
     for (const char *type : {"auto", "draft-dspark", "draft-dflash"}) {
         EXPECT_GT(runs[type].drafted, 0) << type << ": the DSpark draft drafted nothing";
@@ -9576,7 +9578,14 @@ TEST(CApiInkling2, ADSparkDraftWithThePlainMarkovHeadDraftsAndAnswersWhatTheTarg
 TEST(CApiInkling2Loop, ADSparkDraftReadsTheInputsOfTheLayersPassByPass) {
     // The draft's target layers count the layers as they run (b12720's features by visit): eleven for seven layers of
     // which four run twice, and the last id is the final norm output.
-    expect_dspark_drafts_and_answers_the_same(true, tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-dspark"));
+    //
+    // The looped layers multiply the rounding between a batch and single tokens: without a draft, the logprobs of the
+    // target alone differ by up to 2e-3 between the two over 48 steps (3.5e-4 for the plain Inkling 2), and with a
+    // draft by no more (0.0018 on Windows arm64). A convolution state that is not rolled back, or one token too short,
+    // moves them by 0.5 and 0.3.
+    constexpr double ROUNDING_OF_THE_LOOP = 1e-2;
+    expect_dspark_drafts_and_answers_the_same(true, tiny_inkling2_spec::loop("jllama-c-api-inkling2-loop-dspark"),
+                                              ROUNDING_OF_THE_LOOP);
 }
 
 TEST(CApiInkling2, ADSparkDraftSampledAtATemperatureAnswersTheSameRequestTheSame) {
@@ -11288,7 +11297,8 @@ TEST(CApiMiniMaxM3, AnIndexerLlamaCppDoesNotRunFailsTheLoadByName) {
         change(spec);
         return spec;
     };
-    constexpr uint32_t NEGATIVE = 1u << 31; // INT32_MIN as the int the graph computes with
+    // INT32_MIN as the int the graph computes with; static: MSVC wants a local constexpr captured (C3493)
+    static constexpr uint32_t NEGATIVE = 1u << 31;
     const struct {
         tiny_model_spec spec;
         std::string reason; // behind "minimax-m3.attention.indexer."
